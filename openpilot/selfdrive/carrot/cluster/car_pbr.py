@@ -156,3 +156,47 @@ def shader_sources(glsl_es: bool):
         vs = "#version 330\n#define ATTR in\n#define VOUT out\n" + _VS_BODY
         fs = "#version 330\n#define VIN in\nout vec4 finalColor;\n#define FRAG finalColor\n" + _FS_BODY
     return vs, fs
+
+
+_ROAD_VS = """
+ATTR vec3 vertexPosition;
+ATTR vec4 vertexColor;
+uniform mat4 mvp;
+VOUT vec3 fragPos;
+VOUT vec4 fragColor;
+void main() {
+    fragPos = vertexPosition;   // batch vertices are already in world space
+    fragColor = vertexColor;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+"""
+
+_ROAD_FS = """
+VIN vec3 fragPos;
+VIN vec4 fragColor;
+uniform float travel;     // metres driven, so the grain moves under the car
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+void main() {
+    vec2 w = vec2(fragPos.x, fragPos.y + travel);
+    float grain = hash(floor(w * 14.0)) - 0.5;                    // aggregate speckle
+    float wear = vnoise(w * vec2(0.35, 0.08)) - 0.5;               // repaired / worn patches
+    float lane = abs(mod(fragPos.x + 1.75, 3.5) - 1.75);               // distance from a lane centre (3.5 m lanes)
+    float tracks = 1.0 - 0.06 * (1.0 - smoothstep(0.15, 0.40, abs(lane - 0.8)));   // darker wheel paths
+    vec3 c = fragColor.rgb * (1.0 + grain * 0.07 + wear * 0.10) * tracks;
+    FRAG = vec4(clamp(c, 0.0, 1.0), fragColor.a);
+}
+"""
+
+
+def road_shader_sources(glsl_es: bool):
+    if glsl_es:
+        head = "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
+        return (head + "#define ATTR attribute\n#define VOUT varying\n" + _ROAD_VS,
+                head + "#define VIN varying\n#define FRAG gl_FragColor\n" + _ROAD_FS)
+    return ("#version 330\n#define ATTR in\n#define VOUT out\n" + _ROAD_VS,
+            "#version 330\n#define VIN in\nout vec4 finalColor;\n#define FRAG finalColor\n" + _ROAD_FS)

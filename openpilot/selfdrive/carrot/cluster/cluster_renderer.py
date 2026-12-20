@@ -1255,6 +1255,10 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         self._vehicle_model = None
         self._vehicle_pbr_shader = None
         self._scene_camera_position = None
+        if getattr(self, "_road_shader", None) is not None:
+            rl.unload_shader(self._road_shader)
+        self._road_shader = None
+        self._road_shader_tried = False
         self._vehicle_model_load_attempted = False
         self._scene_cache_key: tuple[object, ...] | None = None
         self._scene_cache: ClusterScene | None = None
@@ -1701,6 +1705,10 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             self._vehicle_model = None
         self._vehicle_pbr_shader = None
         self._scene_camera_position = None
+        if getattr(self, "_road_shader", None) is not None:
+            rl.unload_shader(self._road_shader)
+        self._road_shader = None
+        self._road_shader_tried = False
         self._vehicle_model_load_attempted = False
         self._scene_cache_key = None
         self._scene_cache = None
@@ -3327,6 +3335,43 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         self._text_measure_cache.clear()
         return font
 
+    def _draw_road_surface(self, strip, state) -> None:
+        """Asphalt under everything else, through the road shader (grain scrolls with the distance driven)."""
+        shader = self._get_road_shader()
+        now = time.monotonic()
+        last = getattr(self, "_road_travel_t", None)
+        speed_mps = max(0.0, float(getattr(state, "speed_kph", 0.0) or 0.0)) / 3.6
+        if last is not None:
+            self._road_travel_m = (getattr(self, "_road_travel_m", 0.0) + speed_mps * min(0.5, now - last)) % 1000.0
+        self._road_travel_t = now
+        if shader is None:
+            self._draw_strip(strip)
+            return
+        travel = rl.ffi.new("float *", getattr(self, "_road_travel_m", 0.0))
+        rl.set_shader_value(shader, self._road_loc_travel, travel, rl.ShaderUniformDataType.SHADER_UNIFORM_FLOAT)
+        rl.begin_shader_mode(shader)
+        try:
+            self._draw_strip(strip)
+        finally:
+            rl.end_shader_mode()
+
+    def _get_road_shader(self):
+        if getattr(self, "_road_shader_tried", False):
+            return getattr(self, "_road_shader", None)
+        self._road_shader_tried = True
+        self._road_shader = None
+        default_id = rl.rl_get_shader_id_default()
+        for glsl_es in (True, False):
+            vs, fs = car_pbr.road_shader_sources(glsl_es)
+            shader = rl.load_shader_from_memory(vs, fs)
+            if shader.id and shader.id != default_id:
+                self._road_loc_travel = rl.get_shader_location(shader, "travel")
+                self._road_shader = shader
+                break
+        if self._road_shader is None:
+            print("road shader unavailable; plain asphalt colour")
+        return self._road_shader
+
     def _load_vehicle_pbr_shader(self):
         """PBR-style car paint (car_pbr.py; user 2026-12-21 "리얼하게"). GLSL ES 100 first (the comma), then 330."""
         default_id = rl.rl_get_shader_id_default()
@@ -3680,6 +3725,8 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         if abs(scene.scene_shift_x_m) > 0.0001:
             rl.rl_translatef(scene.scene_shift_x_m, 0.0, 0.0)
         try:
+            if scene.road_surface.left:
+                self._draw_road_surface(scene.road_surface, state)
             profile_stage = self._profile_start()
             for strip in scene.highlight_lanes:
                 self._draw_strip(strip)
