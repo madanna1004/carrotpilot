@@ -114,6 +114,8 @@ CORNER_DETECTION_STALE_S = 0.8
 RADAR_MIN_LONGITUDINAL_M = 0.0
 RADAR_FRONT_MAX_LONGITUDINAL_M = 180.0
 CORNER_RADAR_REAR_MIN_LONGITUDINAL_M = -180.0
+BSM_FLAG_ONLY_LONGITUDINAL_M = -3.0
+BSM_FLAG_ONLY_LATERAL_M = 3.4
 CCNC_CORNER_RADAR_ADDRESS = 0x162
 ADRV_CORNER_RADAR_ADDRESS = 0x1EA
 CORNER_OBJECT_TRACK_ID_OFFSET = 200
@@ -4743,6 +4745,17 @@ def car_state_corner_detections(car_state: Any) -> tuple[DetectedVehicle, ...]:
             continue
         distance_m = safe_float(car_state, distance_name, 0.0)
         if not 0.2 < distance_m < 180.0:
+            if label in ("LR", "RR"):
+                # Side sensor with a flag only (GM BCMBlindSpotMonitor, e.g. the Bolt EV; user, 2026-12-19):
+                # show a car in that adjacent lane, beside and just behind the ego car.
+                detections.append(
+                    DetectedVehicle(
+                        label=label,
+                        longitudinal_m=BSM_FLAG_ONLY_LONGITUDINAL_M,
+                        lateral_m=side * BSM_FLAG_ONLY_LATERAL_M,
+                        source="carState",
+                    )
+                )
             continue
         longitudinal_m = forward_sign * distance_m
         lateral_mag = normalized_lateral_m(safe_float(car_state, lateral_name, 0.0))

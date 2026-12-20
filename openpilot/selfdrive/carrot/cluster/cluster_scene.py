@@ -194,6 +194,9 @@ LANE_HIGHLIGHT_ALPHA = 220
 LANE_HIGHLIGHT_ROUTE_ALPHA = 170
 LIGHT_THEME_WHITE_LANE_MARKING = (208, 216, 224)
 BSD_LANE_MARKING_MATCH_TOLERANCE = 0.45
+BSD_LANE_FILL_COLOR = (222, 72, 64, 90)
+BSD_LANE_FILL_START_M = -12.0
+BSD_LANE_FILL_END_M = 10.0
 LANE_DASH_LENGTH_M = 5.2
 LANE_DASH_GAP_M = 4.2
 
@@ -3678,6 +3681,23 @@ def build_cluster_scene(
         )
         if highlight_strip is not None:
             highlight_lanes.append(highlight_strip)
+    # Side sensor (blind spot) occupied lane: a red floor tint beside the ego car (user, 2026-12-19).
+    for occupied, lane_offset in ((state.left_blindspot, -1.0), (state.right_blindspot, 1.0)):
+        if not occupied:
+            continue
+        bsd_strip = lane_floor_strip(
+            state,
+            lane_offset,
+            BSD_LANE_FILL_COLOR,
+            lane_width_m,
+            max(road_start_m, BSD_LANE_FILL_START_M),
+            min(road_end_m, BSD_LANE_FILL_END_M),
+            max(4, road_steps // 4),
+            route_mode,
+            0.005,
+        )
+        if bsd_strip is not None:
+            highlight_lanes.append(bsd_strip)
     profile_scene_add(profile_add, "scene.build.highlight_lanes", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)

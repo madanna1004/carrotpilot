@@ -6,6 +6,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from io import BytesIO
+try:
+  from openpilot.selfdrive.carrot.cluster import car_pbr
+except ImportError:  # loaded as a plain module from the cluster folder
+  import car_pbr
 import base64
 import binascii
 import math
@@ -123,7 +127,11 @@ OPENPILOT_FONT_DIR = SELFDRIVE_DIR / "assets" / "fonts"
 OPENPILOT_ADDON_FONT_DIR = SELFDRIVE_DIR / "assets" / "addon" / "font"
 KAIGEN_GOTHIC_KR_BOLD_FONT_PATH = OPENPILOT_FONT_DIR / "KaiGenGothicKR-Bold.ttf"
 JETBRAINS_MONO_FONT_PATH = OPENPILOT_FONT_DIR / "JetBrainsMono-Medium.ttf"
-VEHICLE_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "cybertruck" / "cybertruck_cluster.obj"
+CYBERTRUCK_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "cybertruck" / "cybertruck_cluster.obj"
+BOLT_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "bolt" / "bolt_cluster.obj"
+# user 2026-12-19: the owner drives a 2019 Bolt EV, so cars are drawn as a Bolt-proportioned hatchback
+VEHICLE_MODEL_PATH = BOLT_MODEL_PATH if BOLT_MODEL_PATH.exists() else CYBERTRUCK_MODEL_PATH
+VEHICLE_MODEL_HEIGHT_SCALE = (1.594 / 1.35) if VEHICLE_MODEL_PATH == BOLT_MODEL_PATH else 1.0  # Bolt is 1.59 m tall
 TPMS_CAR_ICON_PATH = CLUSTER_DIR / "assets" / "images" / "tpms_toy_car.png"
 SPEED_BG_PATH = SELFDRIVE_DIR / "assets" / "images" / "speed_bg.png"
 TRAFFIC_RED_ICON_PATH = SELFDRIVE_DIR / "assets" / "images" / "traffic_red.png"
@@ -142,7 +150,9 @@ ROUTE_CONTROL_BAR_W = ROUTE_CONTROL_PANEL_W - 284.0
 # Keep the road camera strictly left of the navigation panel. These constants are
 # shared so future panel layout changes cannot reintroduce an overlap.
 NAVI_LIVE_PANEL_RIGHT = DESIGN_WIDTH - 4
-NAVI_LIVE_PANEL_W = 792
+NAVI_LIVE_PANEL_W = 845  # user 2026-12-19: match TMAP map stream 16:9 (960x540) without crop (was 792)
+YEPPEUNI_SCENE_SCALE = 0.9  # user 2026-12-19: 3D road at 90 % in the 이쁘니 split
+YEPPEUNI_SCENE_SHIFT_X = 60.0  # design px to the right
 NAVI_LIVE_PANEL_X = NAVI_LIVE_PANEL_RIGHT - NAVI_LIVE_PANEL_W
 TRIP_REPORT_PANEL_X = NAVI_LIVE_PANEL_X
 TRIP_REPORT_PANEL_Y = 1.0
@@ -457,6 +467,24 @@ VEHICLE_MATERIAL_COLORS: dict[str, tuple[int, int, int, int]] = {
     "Material.006": (18, 20, 22, 255),
 }
 DEFAULT_VEHICLE_MATERIAL_COLOR = (142, 150, 156, 255)
+# Bolt model palette (user, 2026-12-19: "이쁘게"): light metallic silver-blue paint, deep tinted glass, satin black
+# trim, LED-white lamps, red tail lamps, machined silver rims.
+VEHICLE_MATERIAL_COLORS.update({
+    "bolt_paint": (198, 208, 218, 255),
+    "bolt_glass": (34, 44, 58, 255),
+    "bolt_trim": (30, 32, 36, 255),
+    "bolt_lamp": (226, 240, 255, 255),
+    "bolt_tail": (236, 42, 38, 255),
+    "bolt_rim": (170, 176, 184, 255),
+    "bolt_tire": (16, 17, 19, 255),
+})
+VEHICLE_PAINTER_VIEW_DIR = (0.0, 0.72, -0.69)  # camera look direction in model space (forward and down)
+VEHICLE_PBR_SHADER = True  # user 2026-12-21: per-pixel car paint (car_pbr.py); False = baked look
+VEHICLE_PBR_LIGHT_DIR = (0.35, -0.55, 0.76)
+VEHICLE_SOFT_SHADOW = True
+VEHICLE_SOFT_SHADING = True  # user 2026-12-19: smoother car look
+VEHICLE_SMOOTH_CREASE_DEG = 70.0
+VEHICLE_LIGHT_DIR = (0.35, -0.55, 0.76)  # model space: x right, y forward, z up (light from behind-above)
 NV12_PACK_VERTEX_SHADER = """
 attribute vec3 vertexPosition;
 attribute vec2 vertexTexCoord;
@@ -742,6 +770,12 @@ def radar_point_speed_label(point: RadarPointMarker, is_metric: bool = True) -> 
 
 
 def vehicle_distance_label(vehicle: VehicleBox, is_metric: bool = True) -> str:
+    if (
+        getattr(vehicle, "label", "") in ("LR", "RR")
+        and vehicle.longitudinal_m is not None
+        and abs(vehicle.longitudinal_m - (-3.0)) < 1e-6
+    ):
+        return ""  # flag-only side sensor car (GM blind spot, user 2026-12-19): no real distance to show
     if (
         vehicle.absolute_speed_kph is not None
         and abs(vehicle.absolute_speed_kph) <= RADAR_STATIC_OBJECT_SPEED_KPH
@@ -1219,6 +1253,8 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         self._nv12_dmabuf_pool_checked = False
         self._nv12_dmabuf_pool_disabled = False
         self._vehicle_model = None
+        self._vehicle_pbr_shader = None
+        self._scene_camera_position = None
         self._vehicle_model_load_attempted = False
         self._scene_cache_key: tuple[object, ...] | None = None
         self._scene_cache: ClusterScene | None = None
@@ -1663,6 +1699,8 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         if self._vehicle_model is not None:
             rl.unload_model(self._vehicle_model)
             self._vehicle_model = None
+        self._vehicle_pbr_shader = None
+        self._scene_camera_position = None
         self._vehicle_model_load_attempted = False
         self._scene_cache_key = None
         self._scene_cache = None
@@ -1811,6 +1849,20 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
     def _point_in_rect(x: float, y: float, rect: "rl.Rectangle") -> bool:
         return rect.x <= x <= rect.x + rect.width and rect.y <= y <= rect.y + rect.height
 
+    def _navi_split_wanted(self, state: ClusterUiState) -> bool:
+        """Screen mode 0 with phone navigation (TMAP over Wi-Fi) shows the navi panel + 3D split, parked or driving.
+
+        Local change (user, 2026-12-19): the ambient dashboard stays for mode 0 without navigation.
+        """
+        if getattr(self, "screen_mode", CLUSTER_SCREEN_MODE_DEFAULT) != CLUSTER_SCREEN_MODE_DEFAULT:
+            return False
+        dashboard = getattr(state, "navi_dashboard", None)
+        return bool(
+            getattr(state, "external_nav_active", False)
+            or (dashboard is not None and dashboard.connected)
+            or self._navi_live_panel_visible(getattr(state, "navi_live", None))
+        )
+
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
         if signal_lights is None:
@@ -1827,7 +1879,7 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             return
         if self.screen_mode in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_DEBUG,
                                 CLUSTER_SCREEN_MODE_DEBUG_SYSTEM, CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
-                                CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT):
+                                CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT) and not self._navi_split_wanted(state):
             self._clear_ambient_dashboard()
             self._draw_ambient_dashboard(state)
             self._profile_add("render.ambient", profile_stage)
@@ -3275,6 +3327,24 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         self._text_measure_cache.clear()
         return font
 
+    def _load_vehicle_pbr_shader(self):
+        """PBR-style car paint (car_pbr.py; user 2026-12-21 "리얼하게"). GLSL ES 100 first (the comma), then 330."""
+        default_id = rl.rl_get_shader_id_default()
+        for glsl_es in (True, False):
+            vs, fs = car_pbr.shader_sources(glsl_es)
+            shader = rl.load_shader_from_memory(vs, fs)
+            if shader.id and shader.id != default_id:
+                shader.locs[rl.ShaderLocationIndex.SHADER_LOC_MATRIX_MODEL] = rl.get_shader_location(shader, "matModel")
+                shader.locs[rl.ShaderLocationIndex.SHADER_LOC_MATRIX_NORMAL] = rl.get_shader_location(shader, "matNormal")
+                self._pbr_loc_view = rl.get_shader_location(shader, "viewPos")
+                self._pbr_loc_dark = rl.get_shader_location(shader, "darkTheme")
+                light = rl.Vector3(*VEHICLE_PBR_LIGHT_DIR)
+                rl.set_shader_value(shader, rl.get_shader_location(shader, "lightDir"), light,
+                                    rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3)
+                return shader
+        print("vehicle PBR shader unavailable; keeping the baked car look")
+        return None
+
     def _load_vehicle_model(self) -> None:
         if self._vehicle_model_load_attempted:
             return
@@ -3283,7 +3353,8 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             return
         try:
             profile_stage = self._profile_start()
-            mesh = self._load_obj_mesh(VEHICLE_MODEL_PATH)
+            pbr_shader = self._load_vehicle_pbr_shader() if VEHICLE_PBR_SHADER else None
+            mesh = self._load_obj_mesh(VEHICLE_MODEL_PATH, pbr=pbr_shader is not None)
             self._profile_add("vehicle_model.parse_obj", profile_stage)
             profile_stage = self._profile_start()
             rl.upload_mesh(rl.ffi.addressof(mesh), False)
@@ -3294,10 +3365,14 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             if not rl.is_model_valid(model):
                 rl.unload_model(model)
                 return
+            if pbr_shader is not None:
+                model.materials[0].shader = pbr_shader
+                self._vehicle_pbr_shader = pbr_shader
             self._vehicle_model = model
         except Exception as exc:
             print(f"Cybertruck vehicle model load failed: {exc}")
             self._vehicle_model = None
+            self._vehicle_pbr_shader = None
 
     def _load_follow_vehicle_texture(self) -> None:
         if self._follow_vehicle_texture is not None:
@@ -3420,7 +3495,7 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             if image is not None and rl.is_image_valid(image):
                 rl.unload_image(image)
 
-    def _load_obj_mesh(self, path: Path):
+    def _load_obj_mesh(self, path: Path, pbr: bool = False):
         vertices: list[tuple[float, float, float]] = []
         normals: list[tuple[float, float, float]] = []
         mesh_vertices: list[float] = []
@@ -3467,6 +3542,8 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
                 normals.append((float(parts[1]), float(parts[2]), float(parts[3])))
             elif tag == "usemtl" and len(parts) >= 2:
                 material_color = VEHICLE_MATERIAL_COLORS.get(parts[1], DEFAULT_VEHICLE_MATERIAL_COLOR)
+                if pbr:
+                    material_color = (*material_color[:3], car_pbr.material_class_for(parts[1]))
             elif tag == "f" and len(parts) >= 4:
                 face = [parse_face_token(token) for token in parts[1:]]
                 for index in range(1, len(face) - 1):
@@ -3483,6 +3560,25 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         vertex_count = len(mesh_vertices) // 3
         if vertex_count < 3 or vertex_count % 3 != 0:
             raise RuntimeError(f"invalid vehicle mesh vertex count: {vertex_count}")
+        if pbr:
+            mesh_normals = car_pbr.smooth_normals(mesh_vertices)  # lit per pixel by the car shader
+        elif VEHICLE_SOFT_SHADING:
+            mesh_colors = self._soft_shade_vehicle_colors(mesh_vertices, mesh_colors)
+        # The capture target has no depth buffer (load_color_render_texture), so triangles land in draw order and the
+        # car's underside and far panels showed through its near side. Draw them far to near for the HUD camera,
+        # which looks at every car from behind and above (painter's order, sorted once; user, 2026-12-19).
+        vx_, vy_, vz_ = VEHICLE_PAINTER_VIEW_DIR
+        order = sorted(
+            range(vertex_count // 3),
+            key=lambda t: -(
+                vx_ * (mesh_vertices[t * 9] + mesh_vertices[t * 9 + 3] + mesh_vertices[t * 9 + 6])
+                + vy_ * (mesh_vertices[t * 9 + 1] + mesh_vertices[t * 9 + 4] + mesh_vertices[t * 9 + 7])
+                + vz_ * (mesh_vertices[t * 9 + 2] + mesh_vertices[t * 9 + 5] + mesh_vertices[t * 9 + 8])
+            ),
+        )
+        mesh_vertices = [value for t in order for value in mesh_vertices[t * 9:t * 9 + 9]]
+        mesh_normals = [value for t in order for value in mesh_normals[t * 9:t * 9 + 9]]
+        mesh_colors = [value for t in order for value in mesh_colors[t * 12:t * 12 + 12]]
 
         mesh = rl.Mesh()
         mesh.vertexCount = vertex_count
@@ -3491,6 +3587,53 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         mesh.normals = self._alloc_float_array(mesh_normals)
         mesh.colors = self._alloc_uchar_array(mesh_colors)
         return mesh
+
+    @staticmethod
+    def _soft_shade_vehicle_colors(mesh_vertices: list[float], mesh_colors: list[int]) -> list[int]:
+        """Bake soft light into the car's vertex colours (user, 2026-12-19: "차량을 좀 더 부드럽게"). Normals are
+        averaged over faces that share a corner (area-weighted, kept apart across creases sharper than
+        VEHICLE_SMOOTH_CREASE_DEG) so the body reads as rounded surfaces with gentle gradients, not flat cut-outs."""
+        tri_count = len(mesh_vertices) // 9
+        face_normals: list[tuple[float, float, float]] = []
+        accum: dict[tuple[int, int, int], list[list[float]]] = {}
+        keys: list[tuple[int, int, int]] = []
+        for t in range(tri_count):
+            b = t * 9
+            ax, ay, az, bx, by, bz, cx, cy, cz = mesh_vertices[b:b + 9]
+            ux, uy, uz = bx - ax, by - ay, bz - az
+            vx, vy, vz = cx - ax, cy - ay, cz - az
+            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            length = math.sqrt(nx * nx + ny * ny + nz * nz)
+            unit = (nx / length, ny / length, nz / length) if length > 1e-12 else (0.0, 0.0, 1.0)
+            face_normals.append(unit)
+            for k in range(3):
+                o = b + k * 3
+                key = (round(mesh_vertices[o] * 2000), round(mesh_vertices[o + 1] * 2000), round(mesh_vertices[o + 2] * 2000))
+                keys.append(key)
+                accum.setdefault(key, []).append([nx, ny, nz, unit[0], unit[1], unit[2]])
+        crease = math.cos(math.radians(VEHICLE_SMOOTH_CREASE_DEG))
+        lx, ly, lz = VEHICLE_LIGHT_DIR
+        ll = math.sqrt(lx * lx + ly * ly + lz * lz)
+        lx, ly, lz = lx / ll, ly / ll, lz / ll
+        out = list(mesh_colors)
+        for t in range(tri_count):
+            fn = face_normals[t]
+            for k in range(3):
+                vi = t * 3 + k
+                sx = sy = sz = 0.0
+                for nx, ny, nz, ux, uy, uz in accum[keys[vi]]:
+                    if ux * fn[0] + uy * fn[1] + uz * fn[2] >= crease:
+                        sx += nx; sy += ny; sz += nz
+                length = math.sqrt(sx * sx + sy * sy + sz * sz)
+                nx, ny, nz = (sx / length, sy / length, sz / length) if length > 1e-12 else fn
+                # front and back faces are both visible (culling is off), so light by the facing magnitude
+                diffuse = abs(nx * lx + ny * ly + nz * lz)
+                sky = 0.5 + 0.5 * nz  # hemisphere: tops brighter, undersides darker
+                shade = 0.52 + 0.36 * diffuse + 0.20 * sky
+                c = vi * 4
+                for ch in range(3):
+                    out[c + ch] = max(0, min(255, int(round(mesh_colors[c + ch] * shade))))
+        return out
 
     def _alloc_float_array(self, values: list[float]):
         data = rl.ffi.cast("float *", rl.mem_alloc(len(values) * rl.ffi.sizeof("float")))
@@ -3512,12 +3655,23 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             scene.camera.fovy_deg,
             rl.CameraProjection.CAMERA_PERSPECTIVE,
         )
+        self._scene_camera_position = vec3(scene.camera.position)
         view_shift_x = self._world_view_shift_x(state)
         driving_offset_x = 0.0
         if abs(view_shift_x) > 0.001:
             driving_offset_x = self._driving_panel_offset_design_x() * self.width / DESIGN_WIDTH
         scene_offset_x = driving_offset_x - view_shift_x
-        if abs(scene_offset_x) > 0.001:
+        # 이쁘니 split (user, 2026-12-19): the 3D road at 90 % size, bottom kept, moved a little right.
+        scene_scale = 1.0
+        if self._yeppeuni_layout_active(state, self._effective_screen_mode(state)):
+            scene_scale = YEPPEUNI_SCENE_SCALE
+        scaled = scene_scale < 0.999
+        if scaled:
+            shift_px = YEPPEUNI_SCENE_SHIFT_X * self.width / DESIGN_WIDTH
+            scene_vx = scene_offset_x + self.width * (1.0 - scene_scale) * 0.5 + shift_px
+            rl.rl_viewport(int(round(scene_vx)), 0, int(round(self.width * scene_scale)),
+                           int(round(self.height * scene_scale)))
+        elif abs(scene_offset_x) > 0.001:
             rl.rl_viewport(int(round(scene_offset_x)), 0, self.width, self.height)
         profile_stage = self._profile_start()
         rl.begin_mode_3d(camera)
@@ -3555,10 +3709,15 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         profile_stage = self._profile_start()
         rl.end_mode_3d()
         self._profile_add("draw_scene.end_mode_3d", profile_stage)
-        if abs(scene_offset_x) > 0.001:
+        label_transform = scaled or abs(scene_offset_x) > 0.001
+        if label_transform:
             rl.rl_viewport(0, 0, self.width, self.height)
             rl.rl_push_matrix()
-            rl.rl_translatef(scene_offset_x, 0.0, 0.0)
+            if scaled:
+                rl.rl_translatef(scene_vx, self.height * (1.0 - scene_scale), 0.0)
+                rl.rl_scalef(scene_scale, scene_scale, 1.0)
+            else:
+                rl.rl_translatef(scene_offset_x, 0.0, 0.0)
         try:
             profile_stage = self._profile_start()
             self._draw_radar_point_labels(
@@ -3578,7 +3737,7 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             )
             self._profile_add("draw_scene.vehicle_badges", profile_stage)
         finally:
-            if abs(scene_offset_x) > 0.001:
+            if label_transform:
                 rl.rl_pop_matrix()
 
     def _world_view_shift_x(self, state: ClusterUiState) -> float:
@@ -3835,13 +3994,23 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
 
     def _draw_vehicle(self, vehicle: VehicleBox) -> None:
         source_marker = vehicle.source.startswith("modelV2") or vehicle.source in ("radarState", "radarPoint", "cornerRadar")
+        bsm_side_car = (
+            getattr(vehicle, "label", "") in ("LR", "RR")
+            and vehicle.longitudinal_m is not None
+            and abs(vehicle.longitudinal_m - (-3.0)) < 1e-6
+        )
         use_model = (
             self._vehicle_model is not None
-            and not source_marker
-            and (not vehicle.source or vehicle.primary or vehicle.cut_in)
+            and (bsm_side_car or (  # flag-only side sensor car drawn as a car (user, 2026-12-19)
+                not source_marker
+                and (not vehicle.source or vehicle.primary or vehicle.cut_in)
+            ))
         )
         if use_model:
-            self._draw_vehicle_shadow(vehicle)
+            if VEHICLE_SOFT_SHADOW:
+                self._draw_vehicle_soft_shadow(vehicle)
+            else:
+                self._draw_vehicle_shadow(vehicle)
             self._draw_vehicle_model(vehicle)
             return
         if vehicle.source and (source_marker or (not vehicle.primary and not vehicle.cut_in)):
@@ -3992,6 +4161,19 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         self._profile_add_elapsed("draw_scene.radar_labels.layout", layout_ms)
         self._profile_add_elapsed("draw_scene.radar_labels.text", text_ms)
 
+    def _draw_vehicle_soft_shadow(self, vehicle: VehicleBox) -> None:
+        """Three feathered layers instead of one hard quad: a soft contact shadow (user, 2026-12-21)."""
+        strength = clamp(vehicle.confidence, 0.0, 1.0)
+        for grow_w, grow_l, alpha in ((1.30, 1.15, 16), (1.16, 1.08, 24), (1.03, 1.01, 38)):
+            hw, hl = vehicle.width_m * 0.5 * grow_w, vehicle.length_m * 0.5 * grow_l
+
+            def corner(lx: float, ly: float) -> Vec3:
+                return Vec3(vehicle.center.x + vehicle.right_x * lx + vehicle.forward_x * ly,
+                            vehicle.center.y + vehicle.right_y * lx + vehicle.forward_y * ly, 0.018)
+
+            self._draw_quad(corner(-hw, -hl), corner(hw, -hl), corner(hw, hl), corner(-hw, hl),
+                            (0, 0, 0, int(alpha * (0.4 + 0.6 * strength))))
+
     def _draw_vehicle_shadow(self, vehicle: VehicleBox) -> None:
         half_width = vehicle.width_m * 0.5
         half_length = vehicle.length_m * 0.5
@@ -4023,11 +4205,23 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         yaw_deg = math.degrees(math.atan2(-vehicle.forward_x, vehicle.forward_y))
         position = rl.Vector3(vehicle.center.x, vehicle.center.y, 0.035)
         rotation_axis = rl.Vector3(0.0, 0.0, 1.0)
-        scale = rl.Vector3(vehicle.width_m, vehicle.length_m, vehicle.height_m)
+        scale = rl.Vector3(vehicle.width_m, vehicle.length_m, vehicle.height_m * VEHICLE_MODEL_HEIGHT_SCALE)
         try:
             rl.rl_disable_backface_culling()
             alpha = int(92 + 163 * clamp(vehicle.confidence, 0.0, 1.0))
+            if getattr(vehicle, "label", "") in ("LR", "RR") and vehicle.longitudinal_m is not None and abs(vehicle.longitudinal_m + 3.0) < 1e-6:
+                alpha = 255  # side-sensor car solid: a see-through body showed its shadow (user, 2026-12-19)
             tint = rl_color(vehicle.body_color) if vehicle.source == "radarPoint" else rl_color(WHITE, alpha)
+            # DrawMesh bypasses the rlgl batch: flush it first, or the queued shadow and road are painted over the car
+            flush = getattr(rl, "rl_draw_render_batch_active", None)
+            if flush is not None:
+                flush()
+            shader = getattr(self, "_vehicle_pbr_shader", None)
+            if shader is not None and self._scene_camera_position is not None:
+                rl.set_shader_value(shader, self._pbr_loc_view, self._scene_camera_position,
+                                    rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3)
+                dark = rl.ffi.new("float *", 1.0 if self._current_theme().is_dark else 0.0)
+                rl.set_shader_value(shader, self._pbr_loc_dark, dark, rl.ShaderUniformDataType.SHADER_UNIFORM_FLOAT)
             rl.draw_model_ex(self._vehicle_model, position, rotation_axis, yaw_deg, scale, tint)
         finally:
             rl.rl_enable_backface_culling()
@@ -4481,6 +4675,70 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
             size -= 2.0
         return self._ellipsize_text(text, size, max_width), size
 
+    def _yeppeuni_layout_active(self, state: ClusterUiState, screen_mode: int) -> bool:
+        """Navi split (mode 0 + phone navigation): the driving side uses the Carrot Web 이쁘니 mode layout.
+
+        Local change (user, 2026-12-19). Status/speed/limit/cruise/gear on the left, clock and trip on the right,
+        the 3D road and ego car in between stay as they are.
+        """
+        return screen_mode == CLUSTER_SCREEN_MODE_DEFAULT and self._navi_split_wanted(state)
+
+    def _draw_yeppeuni_widgets(self, state: ClusterUiState) -> None:
+        theme = self._current_theme()
+        engaged = state.cruise_display_state == "engaged"
+        x0 = 36.0
+        # Driving status, as the web's 수동 운전 / 자동 운전 line.
+        if engaged:
+            status_text, status_color = "자동 운전", GREEN
+        elif state.cruise_display_state == "paused":
+            status_text, status_color = "대기", AMBER
+        else:
+            status_text, status_color = "수동 운전", theme.muted
+        rl.draw_circle(int(x0 + 8), 40, 8.0, rl_color(status_color))
+        self._draw_text(status_text, x0 + 26.0, 40.0, 28.0, status_color if engaged else theme.muted)
+        # Big speed.
+        speed = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
+        self._draw_text(f"{max(0.0, speed):.0f}", x0 - 4.0, 136.0, 118.0, theme.text)
+        self._draw_text("km/h", x0, 226.0, 28.0, theme.muted)
+        # Speed limit sign.
+        if state.speed_limit_kph:
+            cx, cy, radius = x0 + 158.0, 226.0, 36.0
+            rl.draw_circle(int(cx), int(cy), radius, rl_color(RED))
+            rl.draw_circle(int(cx), int(cy), radius - 7.0, rl_color(WHITE))
+            self._draw_text(str(int(state.speed_limit_kph)), cx, cy, 30.0, (20, 20, 20), anchor="center")
+        # Cruise set speed and follow gap bars.
+        cruise = state.cruise_kph if state.cruise_kph else None
+        cruise_text = f"설정 {cruise}" if cruise is not None else "설정 --"
+        # 설정 text 2.5x larger (user, 2026-12-19); the gear letters were removed.
+        cruise_size, cruise_y = 70.0, 314.0
+        cruise_color = GREEN if engaged else theme.muted
+        self._draw_text(cruise_text, x0, cruise_y, cruise_size, cruise_color)
+        # Follow gap as four bars under the 설정 text, clear of the 3D road edge.
+        gap = 0 if state.cruise_gap is None else max(0, min(4, int(state.cruise_gap)))
+        for index in range(4):
+            bx = x0 + index * 50.0
+            filled = index < gap
+            self._rounded_rect(bx, 360.0, 42.0, 14.0, 4.0,
+                               GREEN if (filled and engaged) else (theme.text if filled else theme.bg),
+                               theme.muted, 2.0)
+        # Clock and this trip, on the right.
+        right = CAMERA_BACKGROUND_W - 32.0
+        left = right - 250.0
+        if state.center_clock_text:
+            self._draw_text(state.center_clock_text, right, 44.0, 46.0, theme.text, anchor="right")
+        self._draw_text("이번 주행", left, 104.0, 24.0, theme.muted)
+        trip = state.trip_report
+        rows = (
+            ("거리", f"{trip.distance_m / 1000.0:.1f} km" if trip is not None else "--"),
+            ("시간", f"{int(trip.duration_s // 60)}분" if trip is not None else "--"),
+            ("자동", f"{trip.auto_ratio_percent:.0f}%" if trip is not None else "--"),
+        )
+        for index, (label, value) in enumerate(rows):
+            y = 146.0 + index * 40.0
+            self._draw_text(label, left, y, 24.0, theme.muted)
+            self._draw_text(value, right, y, 26.0, theme.text, anchor="right")
+            rl.draw_line_ex(rl.Vector2(left, y + 20.0), rl.Vector2(right, y + 20.0), 1.0, rl_color(theme.faint))
+
     def _draw_driving_hud_content(
         self,
         state: ClusterUiState,
@@ -4495,6 +4753,13 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         if abs(offset_x) > 0.001:
             rl.rl_translatef(offset_x, 0.0, 0.0)
         try:
+            if self._yeppeuni_layout_active(state, screen_mode):
+                self._draw_turn_signal("left", left_signal_lit, show_inactive=False,
+                                       center_x_offset=self._turn_signal_center_x_offset(state, "left"))
+                self._draw_turn_signal("right", right_signal_lit, show_inactive=False,
+                                       center_x_offset=self._turn_signal_center_x_offset(state, "right"))
+                self._draw_yeppeuni_widgets(state)
+                return
             profile_stage = self._profile_start()
             self._draw_speed_block(state, tpms_offset_x=tpms_offset_x)
             self._profile_add("hud.speed_block", profile_stage)
@@ -4595,15 +4860,16 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         profile_stage = self._profile_start()
         screen_mode = self._effective_screen_mode(state)
         offset_x = self._driving_hud_offset_design_x(screen_mode)
+        fps_left = self._yeppeuni_layout_active(state, screen_mode)
         if abs(offset_x) > 0.001:
             rl.rl_push_matrix()
             try:
                 rl.rl_translatef(offset_x, 0.0, 0.0)
-                self._draw_git_status(state.git_status, state.network_address, state.actual_fps)
+                self._draw_git_status(state.git_status, state.network_address, state.actual_fps, fps_left=fps_left)
             finally:
                 rl.rl_pop_matrix()
         else:
-            self._draw_git_status(state.git_status, state.network_address, state.actual_fps)
+            self._draw_git_status(state.git_status, state.network_address, state.actual_fps, fps_left=fps_left)
         self._profile_add("hud.git_status", profile_stage)
         if include_core_usage:
             profile_stage = self._profile_start()
@@ -7248,6 +7514,7 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         status: GitBranchStatus | None,
         network_address: str | None = None,
         actual_fps: float | None = None,
+        fps_left: bool = False,
     ) -> None:
         if status is None and network_address is None:
             return
@@ -7280,7 +7547,11 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
                 cache=True,
             )
             network_width, _ = self._measure_text(network_text, text_size, spacing)
-            self._draw_actual_fps(actual_fps, text_x + network_width + 18.0, network_y)
+            if fps_left:
+                # 이쁘니 split (user, 2026-12-19): FPS at the bottom-left, under the speed column.
+                self._draw_actual_fps(actual_fps, 36.0, center_y)
+            else:
+                self._draw_actual_fps(actual_fps, text_x + network_width + 18.0, network_y)
 
     def _draw_actual_fps(self, actual_fps: float | None, x: float, center_y: float) -> None:
         if actual_fps is None or not math.isfinite(actual_fps):
