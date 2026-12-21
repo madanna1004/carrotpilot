@@ -14,6 +14,7 @@ import base64
 import binascii
 import math
 import os
+import struct
 import time
 import traceback
 from pathlib import Path
@@ -119,6 +120,7 @@ from cluster_scene import (
 )
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_utils import blink_visible, clamp
+import filament_view
 
 
 CLUSTER_DIR = Path(__file__).resolve().parent
@@ -1591,8 +1593,14 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
 
     def _close_resources(self) -> None:
         self._system_stats.close()
+        if getattr(self, "_filament", None) is not None:
+            self._filament.close()
+            self._filament = None
         if not self._window_open:
             return
+        if getattr(self, "_filament_texture", None) is not None:
+            rl.unload_texture(self._filament_texture)
+            self._filament_texture = None
         self._close_ambient_resources()
         if self._direct_nv12_readback is not None:
             self._direct_nv12_readback.close()
@@ -3335,6 +3343,96 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         self._text_measure_cache.clear()
         return font
 
+    def _draw_scene_filament(self, scene, state, scene_vx: float, scene_scale: float) -> bool:
+        """Draw the right-hand 3D view with the Filament helper. False: draw the raylib scene instead."""
+        view = getattr(self, "_filament", None)
+        if view is None:
+            x0 = int(round(NAVI_LIVE_PANEL_W * self.width / DESIGN_WIDTH))
+            y0 = int(round(self.height * (1.0 - scene_scale)))
+            view = self._filament = filament_view.FilamentView(self.width - x0, self.height - y0, BOLT_MODEL_PATH)
+            self._filament_texture = None
+        if not view.wanted() or not view.render(self._filament_payload(scene, state, view, scene_vx, scene_scale)):
+            return False
+        if self._filament_texture is None:
+            image = rl.gen_image_color(view.width, view.height, rl.BLANK)
+            self._filament_texture = rl.load_texture_from_image(image)
+            rl.unload_image(image)
+        texture = self._filament_texture
+        rl.update_texture(texture, rl.ffi.cast("void *", rl.ffi.from_buffer(view.buffer)))
+        rl.begin_blend_mode(rl.BlendMode.BLEND_ALPHA_PREMULTIPLY)
+        rl.draw_texture(texture, self.width - view.width, self.height - view.height, rl.WHITE)
+        rl.end_blend_mode()
+        rl.rl_draw_render_batch_active()  # before the caller changes the viewport
+        return True
+
+    def _filament_payload(self, scene, state, view, scene_vx: float, scene_scale: float) -> bytes:
+        now = time.monotonic()
+        last = getattr(self, "_filament_t", now)
+        self._filament_t = now
+        speed_mps = max(0.0, float(getattr(state, "speed_kph", 0.0) or 0.0)) / 3.6
+        self._filament_travel = (getattr(self, "_filament_travel", 0.0) + speed_mps * min(0.5, now - last)) % 1000.0
+        parts: list[bytes] = []
+        count = 0
+
+        def add(points: bytes, color, kind: int = 1, x_offset: float = 0.0) -> None:
+            nonlocal count
+            rgba = bytes((int(color[0]), int(color[1]), int(color[2]), int(color[3]) if len(color) > 3 else 255))
+            parts.append(struct.pack("<f4sII", x_offset, rgba, len(points) // 12, kind) + points)
+            count += 1
+
+        def add_strip(strip, kind: int = 1) -> None:
+            n = min(len(strip.left), len(strip.right))
+            if n >= 2:
+                points, point_count = self._triangle_strip_points_for(strip, n)
+                add(bytes(rl.ffi.buffer(points, point_count * 12)), strip.color, kind, strip.x_offset_m)
+
+        def add_quad(a, b, c, d, color) -> None:
+            add(struct.pack("<12f", *a, *b, *d, *c), color)
+
+        def add_box(cx, cy, rx, ry, fx, fy, w, l, z0, z1, side, rear, top) -> None:
+            def at(x, y, z):
+                return cx + rx * x + fx * y, cy + ry * x + fy * y, z
+            w, l = w * 0.5, l * 0.5
+            for x in (-w, w) if cx > 0 else (w, -w):  # the side facing the camera last
+                add_quad(at(x, l, z0), at(x, -l, z0), at(x, -l, z1), at(x, l, z1), side)
+            add_quad(at(-w, -l, z1), at(w, -l, z1), at(w, l, z1), at(-w, l, z1), top)
+            add_quad(at(-w, -l, z0), at(w, -l, z0), at(w, -l, z1), at(-w, -l, z1), rear)
+
+        if scene.road_surface.left:
+            add_strip(scene.road_surface, 0)
+        for group in (scene.highlight_lanes, scene.road_edges, scene.lane_markings, scene.planned_path):
+            for strip in group:
+                add_strip(strip)
+        for point in scene.radar_points:
+            side, high = max(0.16, point.radius_m * 1.75), max(0.12, point.radius_m * 1.15)
+            z = point.center.z - high * 0.5
+            add_box(point.center.x, point.center.y, 1.0, 0.0, 0.0, 1.0, side, side, z, z + high, point.color, point.color, point.color)
+        cars: list[bytes] = []
+        for v in sorted(scene.vehicles, key=lambda item: -item.center.y):
+            c = v.center
+            if v.source != "radarPoint" and v.confidence >= 0.5 and len(cars) < 8:
+                if v.source and (v.primary or v.cut_in):  # keep the HUD's highlight colour, as a floor plate under the car
+                    w, l = v.width_m * 0.68, v.length_m * 0.60
+                    corners = [(c.x + v.right_x * x + v.forward_x * y, c.y + v.right_y * x + v.forward_y * y, 0.02)
+                               for x, y in ((-w, -l), (w, -l), (w, l), (-w, l))]
+                    add_quad(*corners, (*v.body_color[:3], 120))
+                cars.append(struct.pack("<10f", c.x, c.y, 0.0, v.right_x, v.right_y, v.forward_x, v.forward_y,
+                                        v.width_m, v.length_m, v.height_m * VEHICLE_MODEL_HEIGHT_SCALE))
+                continue
+            alpha = int(80 + 150 * clamp(v.confidence, 0.0, 1.0))
+            z0 = max(0.0, c.z - v.height_m * 0.5)
+            add_box(c.x, c.y, v.right_x, v.right_y, v.forward_x, v.forward_y, max(0.55, v.width_m * 0.68),
+                    max(1.05, v.length_m * 0.64), z0, z0 + max(0.42, v.height_m * 0.45),
+                    (*v.side_color[:3], alpha), (*v.rear_color[:3], alpha), (*v.body_color[:3], alpha))
+        # the part of the scaled raylib viewport that the texture covers, in its normalized device coordinates
+        view_x, view_w = int(round(scene_vx)), int(round(self.width * scene_scale))
+        ndc = [2.0 * (x - view_x) / view_w - 1.0 for x in (self.width - view.width, self.width)]
+        eye, target = scene.camera.position, scene.camera.target
+        head = struct.pack("<15fII", eye.x, eye.y, eye.z, target.x, target.y, target.z, scene.camera.fovy_deg,
+                           self.width / self.height, ndc[0], ndc[1], -1.0, 1.0, self._filament_travel, scene.scene_shift_x_m,
+                           1.0 if self._current_theme().is_dark else 0.0, count, len(cars))
+        return head + b"".join(parts) + b"".join(cars)
+
     def _draw_road_surface(self, strip, state) -> None:
         """Asphalt under everything else, through the road shader (grain scrolls with the distance driven)."""
         shader = self._get_road_shader()
@@ -3711,9 +3809,13 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         if self._yeppeuni_layout_active(state, self._effective_screen_mode(state)):
             scene_scale = YEPPEUNI_SCENE_SCALE
         scaled = scene_scale < 0.999
+        solid = scene
         if scaled:
             shift_px = YEPPEUNI_SCENE_SHIFT_X * self.width / DESIGN_WIDTH
             scene_vx = scene_offset_x + self.width * (1.0 - scene_scale) * 0.5 + shift_px
+            if self._draw_scene_filament(scene, state, scene_vx, scene_scale):
+                solid = replace(scene, road_surface=replace(scene.road_surface, left=(), right=()), highlight_lanes=(),
+                                road_edges=(), lane_markings=(), planned_path=(), radar_points=(), vehicles=())
             rl.rl_viewport(int(round(scene_vx)), 0, int(round(self.width * scene_scale)),
                            int(round(self.height * scene_scale)))
         elif abs(scene_offset_x) > 0.001:
@@ -3725,30 +3827,30 @@ class ClusterUiRenderer(ScreensDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
         if abs(scene.scene_shift_x_m) > 0.0001:
             rl.rl_translatef(scene.scene_shift_x_m, 0.0, 0.0)
         try:
-            if scene.road_surface.left:
-                self._draw_road_surface(scene.road_surface, state)
+            if solid.road_surface.left:
+                self._draw_road_surface(solid.road_surface, state)
             profile_stage = self._profile_start()
-            for strip in scene.highlight_lanes:
+            for strip in solid.highlight_lanes:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.highlight_lanes", profile_stage)
             profile_stage = self._profile_start()
-            for strip in scene.road_edges:
+            for strip in solid.road_edges:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.road_edges", profile_stage)
             profile_stage = self._profile_start()
-            for strip in scene.lane_markings:
+            for strip in solid.lane_markings:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.lane_markings", profile_stage)
             profile_stage = self._profile_start()
-            for strip in scene.planned_path:
+            for strip in solid.planned_path:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.planned_path", profile_stage)
             profile_stage = self._profile_start()
-            for point in scene.radar_points:
+            for point in solid.radar_points:
                 self._draw_radar_point(point)
             self._profile_add("draw_scene.radar_points", profile_stage)
             profile_stage = self._profile_start()
-            for vehicle in scene.vehicles:
+            for vehicle in solid.vehicles:
                 self._draw_vehicle(vehicle)
             self._profile_add("draw_scene.vehicles", profile_stage)
         finally:
