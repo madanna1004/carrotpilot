@@ -40,6 +40,8 @@ globalThis.CarrotIntroShell = (() => {
   const BACK_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
     stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M15 18l-6-6 6-6"/></svg>`;
+  const CLOSE_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
 
   let currentId = "welcome";
   let history = [];        // 방문한 step id 스택 (현재 것은 안 들어있다)
@@ -62,32 +64,70 @@ globalThis.CarrotIntroShell = (() => {
     p.className = "intro-pane";
     p.dataset.introStep = currentId;
 
+    /* 위 막대: 이전 · 진행 막대 · 건너뛰기(기본 설정 단계) · 닫기(미리보기). 판이 스크롤해도 붙어 있다. */
+    const bar = document.createElement("div");
+    bar.className = "intro-bar";
+    p.appendChild(bar);
+
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "intro-back";
+    back.setAttribute("aria-label", CarrotIntro.t("back"));
+    back.innerHTML = `${BACK_ICON}<span>${CarrotIntro.t("back")}</span>`;
+    back.addEventListener("click", goBack);
+    bar.appendChild(back);
+
+    /* 진행 막대 — 본 흐름에서 몇 번째인지. 첫 화면과 흐름 밖(설정 불러오기)은 비운다. */
+    const progress = document.createElement("div");
+    progress.className = "intro-progress";
+    const order = CarrotIntro.flow().map((s) => s.id);
+    const at = order.indexOf(currentId);
+    if (at > 0 && order.length > 1) {
+      const pct = Math.round((at / (order.length - 1)) * 100);
+      progress.style.setProperty("--intro-progress", `${pct}%`);
+      progress.setAttribute("role", "progressbar");
+      progress.setAttribute("aria-valuemin", "0");
+      progress.setAttribute("aria-valuemax", "100");
+      progress.setAttribute("aria-valuenow", String(pct));
+    } else {
+      progress.hidden = true;
+    }
+    bar.appendChild(progress);
+
+    /* 기본 설정 단계는 건너뛰기 길을 둔다. 고르지 않고 지나가면 그 단계의 값은
+       쓰지 않는다(이미 고른 앞 단계 값은 그대로). 이전으로 돌아오면 다시 고를 수 있다. */
+    if (step.skippable && !CarrotIntro.ctx.restored) {
+      const skip = document.createElement("button");
+      skip.type = "button";
+      skip.className = "intro-bar__skip intro-skip";
+      skip.textContent = CarrotIntro.t("skipSetupShort");
+      skip.title = CarrotIntro.t("skipSetup");
+      skip.setAttribute("aria-label", CarrotIntro.t("skipSetup"));
+      skip.addEventListener("click", () => goTo(CarrotIntro.SKIP_TARGET));
+      bar.appendChild(skip);
+    }
+
+    if (CarrotIntro.ctx.preview) {
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "intro-close";
+      close.setAttribute("aria-label", CarrotIntro.t("previewClose"));
+      close.title = CarrotIntro.t("previewClose");
+      close.innerHTML = CLOSE_ICON;
+      close.addEventListener("click", finish);
+      bar.appendChild(close);
+
+      const note = document.createElement("div");
+      note.className = "intro-preview-note";
+      note.textContent = CarrotIntro.t("preview");
+      p.appendChild(note);
+    }
+
     const col = document.createElement("div");
     col.className = "intro-col";
     /* 중국어는 word-break 규칙이 달라 lang 을 심는다 (intro.css 참조) */
     if (CarrotIntro.ctx.lang === "zh") col.setAttribute("lang", "zh");
     p.appendChild(col);
-
-    const back = document.createElement("button");
-    back.type = "button";
-    back.className = "intro-back";
-    back.innerHTML = `${BACK_ICON}<span>${CarrotIntro.t("back")}</span>`;
-    back.addEventListener("click", goBack);
-    p.appendChild(back);
-
-    if (CarrotIntro.ctx.preview) {
-      const note = document.createElement("div");
-      note.className = "intro-preview-note";
-      note.textContent = CarrotIntro.t("preview");
-      p.appendChild(note);
-
-      const close = document.createElement("button");
-      close.type = "button";
-      close.className = "intro-close";
-      close.textContent = CarrotIntro.t("previewClose");
-      close.addEventListener("click", finish);
-      p.appendChild(close);
-    }
 
     const result = step.render(col) || null;
     /* render 는 cleanup 함수만 반환하거나, { cleanup, onBack } 을 반환할 수 있다 */
@@ -163,14 +203,25 @@ globalThis.CarrotIntroShell = (() => {
   }
 
   /* ── 개막 / 폐막 ──────────────────────────────────────── */
-  function open({ preview = false } = {}) {
+  function open({ preview = false, tour = false } = {}) {
     if (!deck.hidden) return false;
 
     deck.hidden = false;
     document.body.dataset.introOpen = "1";
 
     CarrotIntro.reset();
-    CarrotIntro.ctx.preview = preview === true;
+    /* 업데이트 안내는 이미 쓰던 기기에 보여 주는 둘러보기다. 고른 값을 쓰면 맞춰 둔 설정을
+       덮으므로 미리보기와 똑같이 아무것도 쓰지 않는다(api.js isPreview). */
+    CarrotIntro.ctx.tour = tour === true;
+    CarrotIntro.ctx.preview = preview === true || CarrotIntro.ctx.tour;
+    /* 처음 설치한 기기가 이 설정을 기다리면(주행이 막혀 있다) 주행에 꼭 필요한 단계만 묻는다. */
+    try {
+      CarrotIntro.ctx.essential = !CarrotIntro.ctx.preview && globalThis.__CARROT_BOOTSTRAP__?.intro?.setupRequired === true;
+    } catch (_) {
+      CarrotIntro.ctx.essential = false;
+    }
+    /* 기기 종류·외장 모니터를 미리 읽어 둔다 — C4 화면 안내를 보일지와 모니터 단계가 쓴다. */
+    CarrotIntro.hardware();
     if (CarrotIntro.ctx.preview) {
       previewDocumentLang = document.documentElement.lang || "";
       document.body.dataset.introPreview = "1";
@@ -201,6 +252,10 @@ globalThis.CarrotIntroShell = (() => {
     if (closing || deck.hidden) return;
     closing = true;
     const wasPreview = CarrotIntro.ctx.preview === true;
+    const wasTour = CarrotIntro.ctx.tour === true;
+    /* 로그 단계에서 "같이 해 보기"를 골랐으면 안내가 닫힌 뒤 실제 로그 화면에서 이어 간다(coach_logs.js).
+       재부팅을 눌렀으면 다시 열릴 때로 미룬다. 미리보기는 마지막 전송을 가로채는 연습판으로. */
+    const coach = CarrotIntro.ctx.logsCoach === true ? (CarrotIntro.ctx.rebooting ? "later" : "now") : "";
     if (cleanup) { cleanup(); cleanup = null; }
     curtain.className = "intro-curtain is-closing";
     setTimeout(() => {
@@ -216,6 +271,17 @@ globalThis.CarrotIntroShell = (() => {
         if (previewDocumentLang) document.documentElement.lang = previewDocumentLang;
         previewDocumentLang = null;
         CarrotIntro.reset();
+        if (wasTour) {
+          /* 페이지를 열 때 게이트가 띄운 안내다: 봤다고 남기고 앱의 첫 페이지로 들어간다. */
+          globalThis.CarrotIntroApi?.markTourSeen?.().catch((err) => console.error("[intro] tour mark failed", err));
+          try {
+            window.bootstrapWebStartPage?.("intro");
+          } catch (err) {
+            console.error("[intro] bootstrapWebStartPage failed", err);
+          }
+        }
+        /* 업데이트 안내에서 "같이 해 보기"를 골랐으면 실제 로그 보내기를 따라 한다(보낼지는 사용자가 누른다). */
+        if (coach) globalThis.CarrotLogsCoach?.start(wasTour ? {} : { preview: true });
         return;
       }
       /* 인트로가 끝나고 나서야 앱의 첫 페이지를 띄운다.
@@ -225,6 +291,8 @@ globalThis.CarrotIntroShell = (() => {
       } catch (err) {
         console.error("[intro] bootstrapWebStartPage failed", err);
       }
+      if (coach === "now") globalThis.CarrotLogsCoach?.start();
+      else if (coach === "later") globalThis.CarrotLogsCoach?.queue();
     }, CURTAIN_MS);
   }
 

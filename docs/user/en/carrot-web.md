@@ -2,15 +2,15 @@
 
 [한국어](../ko/carrot-web.md)
 
-Carrot Web is a local web interface for viewing and managing carrotpilot from a phone, tablet, or PC connected to the same network as the device. It provides driving status, settings, logs, updates, and diagnostic tools.
+Carrot Web is a local web interface for viewing and managing HLPilot from a phone, tablet, or PC connected to the same network as the device. It provides driving status, settings, logs, updates, and diagnostic tools.
 
 > [!WARNING]
 > Do not operate Carrot Web while driving. Change settings, select logs, enter terminal commands, and run tools only after parking safely.
 
 ## Connecting
 
-1. Connect the carrotpilot device and your browser device to the same Wi-Fi network or hotspot.
-2. Find the carrotpilot device IP address.
+1. Connect the HLPilot device and your browser device to the same Wi-Fi network or hotspot.
+2. Find the HLPilot device IP address.
 3. Open `http://device-IP:7000` in the browser.
 
 Example: `http://192.168.0.25:7000`
@@ -19,6 +19,31 @@ Select the white carrot icon on the device to show a large QR code for its curre
 
 Carrot Web is a local device-management interface. Do not expose it directly to the internet or give its address, a remote-support link, or terminal access to an untrusted person.
 
+### First-run guide
+
+On a freshly installed device, opening Carrot Web the first time shows a short guide. A device already in use (a car was chosen, a setting was changed, or a car was recognized) does not get it. Type `carrot web-intro` in `Terminal` to replay it as a preview; the preview saves nothing.
+
+**A freshly installed comma (from 2026-12-21):** when the first boot after installing recognizes a new device, driving stays off, even with the ignition on, until the first setup is done. The comma screen shows a QR code, and next to it one step at a time that changes every few seconds (join the same Wi-Fi, scan the QR to set up on the web, the address to open by hand, drive as soon as it is done). Connect the phone to the comma's Wi-Fi and scan the QR to open this guide. It then asks only what driving needs (language, car, HDA and driving control or long control, lane change, legal notice) and skips Bluetooth navigation, the external monitor, the settings mode, the C4 screen and the log how-to; those can be set up later in Settings. Tapping `Start` on the last page clears the QR from the comma screen and the car can be driven right away. If the comma has no Wi-Fi, a Wi-Fi icon takes the QR code's place; tapping it opens the Wi-Fi list right away. A device that has booted before, such as one that received this version as an update, is never held back.
+
+**An updated device (from 2026-12-21):** a device already in use shows this guide once, as a walk-through, the first time the web settings open after an update. A `What's new` line sits on top, and like the preview nothing you pick changes a setting (the Bluetooth pages only show the current state). Closing it, or `Start` on the last page, enters the web settings and it does not come back; only an update that changes the guide a lot shows it once more. If you chose the log walk-through on the last page, it then runs on the real Logs page.
+
+1. **Language:** Korean, English or Chinese. `Import settings` restores a backup file right away.
+2. **Car:** choose the maker, then the model. The chosen car is used to recognize the car at the next start (`CarSelected3`). If it is not listed, or you are unsure, tap `Not listed · let it detect the car` at the bottom: nothing is written and the car is detected at start.
+3. **HDA generation and driving control:** only for Hyundai, Kia and Genesis. Driving control is a set of settings matched to where the harness is connected, applied at the end. The questions mean nothing on other makers, so they are skipped. The server also refuses that set for a car chosen as another maker (or recognized as one at the last start) (from 2026-12-18).
+4. **Let it handle speed too? (long control):** only for cars that are not Hyundai, Kia or Genesis, including a car left to detection (from 2026-12-21). `On · openpilot long` lets openpilot drive acceleration and braking (`AlphaLongitudinalEnabled` on); `Off · stock cruise` keeps steering only. It is applied at the end and takes effect from the next start. If the car and wiring do not support it, it switches itself off at start and the stock cruise stays in charge (on GM it is the value the Traverse, Bolt camera long and Malibu SASCM use). On some cars turning long control on disables the stock automatic emergency braking (AEB). The same toggle is under **Settings → Device** later.
+5. **With the turn signal on:** `Change right away` (as soon as the next lane is clear), `Change on a nudge` (nudge the wheel that way to start) or `Don't change lanes` (the signal never changes lanes) (`LaneChangeNeedTorque` `0`/`1`/`-1`). Applied at the end.
+6. **Outside monitor:** looks for an outside monitor plugged into the comma (from 2026-12-21). With a TURZX 9.2-inch plugged in it suggests `On · custom cluster`, which at the end turns the external HUD on as the custom cluster with automatic brightness and 20 frames a second (`ClusterHud` 1, `ClusterHudDisplayMode` 3, `ClusterHudBrightness` 0, `ClusterHudFps` 20). `Don't use it`, no monitor, or a 12.3-inch one (not usable as the cluster) leaves the external HUD settings alone. If you just plugged it in, tap `Look again`.
+7. **Phone navigation:** `Over Bluetooth (recommended)` connects the phone for real over five pages, so the comma takes Tmap or Naver Map guidance over Bluetooth without Navdy (from 2026-12-21). ① Install the apps: a QR, `Open link` and `Copy link` go straight to `CarrotPilot navigation · Bluetooth` in the app drawer apps.hyuklee.cc. Scan the QR with the phone's camera (or tap `Open link` when viewing this on the phone) and install Wayon Navdy Bridge and Tmap or Naver Map. If the browser refuses to copy, the page shows the whole address to long-press and copy → ② allow the bridge's `Nearby devices` permission (Samsung: battery `Unrestricted`) → ③ **Bluetooth connection:** the page reads the comma's Bluetooth every second and shows one thing to do. With Bluetooth off it offers `Turn Bluetooth on`; `Allow (2 min)` shows the comma's name and the time left; tap that name in the phone's Bluetooth list and both show the same six digits; tap `Pair` on the phone and `Confirm` on the page, and `Bluetooth connected!` appears with the phone's name. A phone already paired passes right away, and `Add another phone` pairs one more. Leaving the page closes the find-me window it opened → ④ **Navigation link:** entering this page switches the navigation input to Bluetooth on the spot (`CarrotNaviSource` 2); open Tmap or Naver Map on the phone and the page shows the bridge reaching it (`Navigation connected!`). If the bridge app is not seen, two phones carry it, or the link drops, it says why, and after 40 seconds it lists four things to check → ⑤ the reboot note. Pages ③ and ④ unlock `Next` once they work. `Later` under pages ①–④ leaves the Bluetooth guide for the next step: nothing changes (a navigation input switched on page ④ goes back to what it was), and the last screen says in one line how to do it later (set Navigation Input to Bluetooth in expert settings, connect the phone under **Tools → Bluetooth**). Guidance arrives once carrot_serv restarts, so the last screen also offers `Save and reboot`; while engaged the reboot is refused and the screen says so. `Not now` on the first choice does the same as `Later`. Over remote access Bluetooth can't be handled, so the page asks to open Carrot Web in the car on the same Wi-Fi; the preview only reads the state and changes nothing.
+8. **Settings view:** `Beginner (recommended)` or `Expert`. See [Beginner mode](#beginner-mode) below; switch any time at the top of Settings.
+9. **Legal notice**
+10. **Reading the comma screen:** numbered pins on a real comma 4 driving screen (default new ui) explain driver monitoring, the wheel (green while steering), the slow-down reason badge (CAM, SECTION, BUMP and so on), the torque bar, the path and a car in the blind spot. One more page covers what the picture lacks: the MAX set speed, the lead bar (green radar, blue camera) with speed difference and distance, the orange wheel with ! (take the wheel now) and the stop timer. A comma 3, whose screen differs, skips it.
+11. **Sending logs:** after two pages (while driving remember the time, place and what happened → park and check Wi-Fi or a hotspot) the guide checks whether the comma has drives to send (from 2026-12-21). If it does, `Do it together (recommended)` puts a bubble and a ring on the real Logs page after the guide, pointing at one thing at a time: `Logs` → `Dashcam` → `≡` at the top right → `Upload recent 2` → `Default: qcamera + rlog` → a kind and one line under `What went wrong?`, then `Send` → sending → `Upload complete 2/2`, then `Close`. You tap everything yourself and it really sends, so it suggests writing ‘practice’ as the reason. Cancelling a window or tapping elsewhere lands back on the right step, and `Stop` in the bubble ends it any time. If you chose `Save and reboot` on the last screen, it starts when Carrot Web opens again after the reboot. With no drives yet, or if you prefer, `Show pictures` shows the picture pages (`Logs › Dashcam` → `≡`, `Upload recent 5` and `Default: qcamera + rlog` → knowing the time, tick that segment and the ones around it and `Upload selected` → the reason → `Upload complete 5/5`). The walk-through is always under **Logs → `≡` → `Walk me through sending logs`**. In the preview the final `Send` is intercepted and nothing is sent. See [Sending dashcam logs for analysis](dashcam-log-sharing.md).
+12. **Ready:** finishing records completion on the device, so the guide does not come back. It lists, one line each, what this guide changes (long control, outside monitor, Bluetooth navigation, the log-sending walk-through).
+
+The guide looks like the rest of Carrot Web (from 2026-12-21): the top bar holds `Back` and a progress bar, choices are rows in a card like Settings and Tools, and the way on is one orange button at the bottom. From the car to the settings view (steps 2–8) the top bar also has `Skip` (skip basic setup) on the right, which goes straight to the legal notice. A step passed without an answer writes nothing and the device keeps what it had; answers already given are applied (the car and HDA when picked, driving control, long control, lane change, outside monitor, navigation input and the settings view at the end). `Back` returns to a step to answer it; in a guide with several pages it steps back a page first. After restoring a backup, the car, monitor and navigation values are not written (the backup's stay) and only the settings view choice applies.
+
+In the car list, the Cadillac CT6 (`CT6-2019 Advanced ACC`) used to show as a separate maker named `CT6-2019`. It is now under Cadillac. The car name itself is unchanged, so recognition is not affected.
+
 ## Pages at a glance
 
 A wide display (a PC, a tablet, an unfolded Fold, a phone held sideways) shows the left rail, and Settings shows the groups on the left and the items on the right. A portrait phone shows the floating bottom bar and one column. Below 1000 px (an unfolded Fold) the rail is narrower, the Tools notifications pull down from the top and Logs stacks each route card. On very wide screens the settings items and the Tools cards keep a readable width.
@@ -26,7 +51,7 @@ A wide display (a PC, a tablet, an unfolded Fold, a phone held sideways) shows t
 | Page | Main purpose |
 |---|---|
 | Drive | Live road video, HUD and driving data, screen-recording control, and recorded-log replay |
-| Settings | carrotpilot and device settings, search, favorites, profiles, and change history |
+| Settings | HLPilot and device settings, search, favorites, profiles, and change history |
 | Tools | Vehicle and language selection, web layout, Git management, backup/restore, and system actions |
 | Logs | Dashcam routes, playback, analysis and upload, plus screen-recording playback and download |
 | Terminal | Device terminal and time-limited remote-support sessions |
@@ -143,7 +168,22 @@ Recorded replay may stop automatically when real driving begins.
 
 ## Settings page
 
-The large words `carrotpilot` and `Device` at the top of Settings are its two tabs; the bold, dark one is the current tab.
+The large words `HLPilot` and `Device` at the top of Settings are its two tabs; the bold, dark one is the current tab.
+
+### Beginner mode
+
+The top of the `HLPilot` tab has a `Beginner` / `Expert · all settings` switch (from 2026-12-21). **Beginner is the default**, and an updated device also opens in beginner mode at first. The choice is saved on the device (web setting `settings_mode`), so every browser on that device sees the same view.
+
+- **Beginner:** one page of the settings a new driver needs instead of search and groups. The rows change the same settings as the expert page, so both always show the same values.
+  - **Curve hug** (steering): a single number. `0` is the default (live ratio `SteerRatioRate` 80%); each `+` adds 2% and holds the car further inside a curve, each `−` takes 2% away and holds it further outside. The range is `−5` (70%) to `+10` (100%, the learned ratio as it is). The current rate shows right under the big number, as in `SR rate 82%`. With a fixed steer ratio (`CustomSR` above 10) the row says this number does nothing, and `Use the learned ratio` sets `CustomSR` back to 0.
+  - **Lane change on the turn signal** (`At once` / `On a nudge` / `Off`) and **Always-on steering** (`AlwaysLateral`).
+  - **Following distance** (speed & gap): a single number. Each `+` moves all four gap-button steps (`TFollowGap1–4`) 0.1 s farther, each `−` 0.1 s closer. `0` is the default 1.10/1.20/1.40/1.60 s; the range is `−3` to `+5`. Below it are each step's time and the rough distance behind a car at 100 km/h (time × speed + stopping distance, with `SpeedTFFactor`). Steps tuned one by one on the expert page are flagged, and each press moves them together, keeping their spacing.
+  - **Drive mode**, **Curve slow-down** (`AutoCurveSpeedFactor`, 10% steps), **Stopping distance** (`StopDistanceCarrot`, 0.5 m steps), **Red light stop** (`TrafficLightDetectMode`), **Speed camera slow-down** (`AutoNaviSpeedCtrlMode`) and **Alert volume** (`SoundVolumeAdjust`, 10% steps, 0 is off).
+  - On a car whose speed openpilot does not drive (as of the last start), following distance, drive mode, stopping distance and red light stop are greyed out with the reason.
+- **Expert · all settings:** the settings page as before (the list below). A link that opens one setting, such as the last-drive tuning advice, switches to expert mode and says so.
+- On a wide screen beginner mode is one centred column instead of the groups and items columns.
+
+The expert page works like this:
 
 - The first screen has the search field, the `Changed settings` card, Favorites, and the group tiles, in that order.
   - Each group tile shows how many settings it holds and how many differ from their defaults (`38 settings · 17 changed`).
@@ -207,19 +247,22 @@ Manage `ONNX Lane and BSD Detection` in **Settings → Driving → Steering → 
 ### Changing the driving model (internal model)
 
 The **Tools → Driving model card** selects the driving model that runs on the comma's own GPU.
-The default is `CD210` (comma's official model). The list contains only models whose inputs and outputs
+The model built into the comma is `CD210` (comma's official model). From the 21 December 2026 update, `Scarab` is
+selected once by itself the first time the comma is parked after updating (ignition off, or in P). It drives on the
+previous model until the download and the compile finish; a model picked after that stays.
+The list contains only models whose inputs and outputs
 this comma can run: the stock layout (with a 24- or 32-frame history) and the layout upstream uses since
 September 2026 (the history kept inside the model).
 
 - Available now
   - `CD210 = WMI V12` (default): comma's official model. Its weights are identical to sunnypilot's `WMI V12`
     (upstream exported the same weights again).
-  - `Scarab (openpilot 1.0)` (experimental): the small model comma shipped in openpilot 1.0 (15 December 2026,
+  - `Scarab (openpilot 1.0)` (recommended, experimental): the small model comma shipped in openpilot 1.0 (15 December 2026,
     commaai/openpilot `5df3948e`). It is distilled from the big Springbok model (the eGPU one) to run on the comma's
     own GPU, keeps its 32-frame history inside the model (the newer layout) and has its own steering and
-    acceleration output (action). It downloads from comma's Hugging Face storage with a pinned hash. It has not been
-    driven on this fork yet. It is not used on a start where a Jetson or an eGPU model drives.
-  - `RDF` (recommended, experimental): an unmerged model comma tested in August 2026.
+    acceleration output (action). It downloads from comma's Hugging Face storage with a pinned hash. It has been
+    driven on this fork since 19 December 2026. It is not used on a start where a Jetson or an eGPU model drives.
+  - `RDF` (experimental): an unmerged model comma tested in August 2026.
   - `WMI V11` (experimental): sunnypilot's `WMI V11`, which reverted V10, so its weights equal `WMI V9`. Its vision
     is the stock one; only the policy (path and speed planning) differs. In sunnypilot V9 and V11 differ only in
     lateral smoothing (0.1 s → 0 s); carrot uses the `LatSmoothSec` setting for it instead.
@@ -314,7 +357,7 @@ The **Tools → Tuning from the last drive card** shows a steering-tuning sugges
 - **Reading the card:** the one line at the top is what to do: `Keep your current settings`, or `Change one value: Lateral accel limit 35 → 40 (3.5 → 4.0 m/s²)`.
   - Below it, **Settings checked** lists each setting on one row: its name, its key (e.g. `LateralTorqueKiV`), the value the drive used, **Keep/Change** and a short reason (`Changing it makes no difference`, …). Values are the numbers you type in the settings page; the brackets give their meaning (e.g. `70 (0.70)`).
   - Tap a row to jump to that setting in the settings page. With a suggested change, **Change it in settings** takes you there, or press **Apply**.
-- **Suggestion:** the comma replays the drive's own curves (simulation) with one value changed by one step at a time: the lateral accel limit (`LateralAccelLimit` ±0.5), the lateral jerk limit (`LatJerkMax` ±1.0), steering I (`LateralTorqueKiV` ±0.20), steering Kf (`LateralTorqueKf` ±0.10), the torque-limit P filter (off ↔ 0.3 s) and the GM torque rise and fall rates (`CustomSteerDeltaUp` ±2, `CustomSteerDeltaDown` ±3). The torque rates start from 0 (the car's own: 10 up, 15 down on the Traverse) and stay inside what the panda allows (12 up, 25 down on the Traverse). Steering I, P, Kf and Kd are only looked at with `Custom torque tuning` (`LateralTorqueCustom`) on.
+- **Suggestion:** the comma replays the drive's own curves (simulation) with one value changed by one step at a time: the lateral accel limit (`LateralAccelLimit` ±0.5), the lateral jerk limit (`LatJerkMax` ±1.0), steering I (`LateralTorqueKiV` ±0.20), steering Kf (`LateralTorqueKf` ±0.10), the torque-limit P filter (off ↔ 0.3 s) and the GM torque rise and fall rates (`CustomSteerDeltaUp` ±2, `CustomSteerDeltaDown` ±3). The torque rates start from 0 (the car's own: 20 up, 25 down on the 33 Hz GM cars like the Traverse since 2026-12-21, 10/15 before) and stay inside what the panda allows (20 up, 25 down; 12 up before 2026-12-17). A drive a 33 Hz GM car made before 2026-12-21 is replayed with the 10/15 it ran with and gets no torque rate advice (a raise against 10/15 would be a cut from today's 20/25). This update drops earlier advice results and analyses afresh. Steering I, P, Kf and Kd are only looked at with `Custom torque tuning` (`LateralTorqueCustom`) on.
   - The car's response is a model fitted to that drive. The same setting replayed with that response changed by 10 % is the noise; only differences larger than that count.
   - A change is suggested only if it helps in most curves (60 % or more) and hardly any get worse, cuts the error by more than 8 % or the drift to the outside by more than 3 cm, and adds no jitter, straight-line error, torque let-go at the limit or time at the limit. Otherwise it says **Keep the current values**.
   - Steering P is shown for reference only (the simulation once judged P differently from the real car, so P is decided from real drives). Steering Kd too: Kd reacts to sensor noise, and the replay has none.

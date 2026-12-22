@@ -58,6 +58,9 @@ class TrafficState(Enum):
 A_CRUISE_MAX_BP_CARROT = [0., 10 * CV.KPH_TO_MS, 40 * CV.KPH_TO_MS, 60 * CV.KPH_TO_MS, 80 * CV.KPH_TO_MS, 110 * CV.KPH_TO_MS, 140 * CV.KPH_TO_MS]
 
 class CarrotPlanner:
+  # E2E: the signal logic watches at or below this speed (m/s); see update()
+  E2E_SIGNAL_WATCH_SPEED = 1.0
+
   def __init__(self, signal_assist=None, start_guard=None, stop_prepare=None):
     # SignalAssistMode defaults OFF; injected helpers support offline comparison.
     self.signal_assist = signal_assist
@@ -79,6 +82,8 @@ class CarrotPlanner:
     self.prepare_decision = None
     self.prepare_control_active = False
     self.signal_detection_suspended = False
+    self.signal_logic_suspended = False
+    self.e2e_signal_watch = False
     self.signal_observation_color = 0
     self.signal_green_active = False
     self.params = Params()
@@ -391,7 +396,8 @@ class CarrotPlanner:
     atc_active = False
     carrot_man = get_carrot_man(sm)
     if carrot_man is not None:
-      traffic_state = 0 if self.signal_detection_suspended else carrot_man.trafficState
+      # Off also while E2E drives: no red is kept for ACC from a navigation DETECT (Codex review 2026-12-21)
+      traffic_state = 0 if self.signal_logic_suspended else carrot_man.trafficState
       atc_turn_left = carrot_man.atcType in ["turn left", "atc left"]
       trigger_start = self.carrot_stay_stop = False
       if atc_turn_left or sm['carState'].leftBlinker:
@@ -462,13 +468,24 @@ class CarrotPlanner:
       self.myDrivingMode = self.drivingModeDetector.get_mode(self.myDrivingModeAuto)
 
   def update(self, sm, v_cruise_kph, mode, *, signal_observation=None, signal_context=None,
-             start_observation=None, start_context=None, prepare_observation=None, prepare_context=None):
+             start_observation=None, start_context=None, prepare_observation=None, prepare_context=None,
+             signals_off=False):
     from openpilot.selfdrive.carrot.signal_road_policy import signal_detection_suspended
-    suspended = signal_detection_suspended(sm)
-    if suspended != self.signal_detection_suspended:
+    road_suspended = signal_detection_suspended(sm)
+    # signals_off: E2E longitudinal control leaves traffic lights to the model. The signal logic only watches while the
+    # car is (nearly) stopped, so ACC finds a red already confirmed when E2E ends at a standstill (Codex review
+    # 2026-12-21: with nothing seen, ACC asked to start for 150 ms and GM's resume let go of the brake); the planner
+    # publishes and applies none of it while E2E drives, and no event sounds. Above E2E_SIGNAL_WATCH_SPEED it runs as on
+    # a motorway: a red the model drove off from without a green is not kept for ACC. The published
+    # signalDetectionSuspended stays the road's. No stop preparation: it brakes on the approach.
+    self.e2e_signal_watch = (signals_off and not road_suspended and
+                             abs(sm['carState'].vEgo) <= self.E2E_SIGNAL_WATCH_SPEED)
+    suspended = road_suspended or (signals_off and not self.e2e_signal_watch)
+    if suspended != self.signal_logic_suspended:
       self.vFilter = MyMovingAverage(10)
       self.stopSignCount = self.startSignCount = 0
-    self.signal_detection_suspended = suspended
+    self.signal_detection_suspended = road_suspended
+    self.signal_logic_suspended = suspended
     if suspended and sm['carState'].softHoldActive == 0 and self.user_stop_distance < 0:
       if self.xState in (XState.e2eStop, XState.e2eStopped, XState.e2ePrepare, XState.e2eStopPrepare):
         self.xState = XState.e2eCruise
@@ -757,7 +774,8 @@ class CarrotPlanner:
       context = prepare_context or {'now': time.monotonic(), 'enabled': False, 'valid': False, 'drive': False}
       self.prepare_decision = self.stop_prepare.update(
         context['now'], prepare_observation,
-        enabled=context['enabled'] and not suspended and self.myDrivingMode != DrivingMode.High and self.trafficLightDetectMode != 0,
+        enabled=(context['enabled'] and not suspended and not signals_off and self.myDrivingMode != DrivingMode.High
+                 and self.trafficLightDetectMode != 0),
         valid=context['valid'], drive=context['drive'],
         speed=v_ego, gas=carstate.gasPressed, brake=carstate.brakePressed,
         lead=prepare_lead_blocked(radarstate),
@@ -774,5 +792,7 @@ class CarrotPlanner:
       if self._prepare_runtime is not None:
         self._prepare_runtime.record_prepare(self.prepare_decision)
     #return v_cruise, stop_dist, mode
+    if signals_off:
+      self.events = Events()   # watching only: no traffic light alert or sound while E2E drives
 
     return v_cruise_kph

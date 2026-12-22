@@ -89,6 +89,16 @@ def manager_init() -> UpdateStatus:
 
   configure_monitoring(params)
 
+  # Fresh install: stay offroad until the essential setup is done on Carrot Web. Decided once, and before the
+  # defaults below are written, since those would hide a first boot. Never stops the boot.
+  try:
+    from openpilot.system.hardware import PC
+    from openpilot.system.manager.hlpilot_setup import decide_setup_gate
+    if not PC:
+      decide_setup_gate(params)
+  except Exception:
+    cloudlog.exception("hlpilot setup gate failed")
+
   # set unset params to their default value
   for k in params.all_keys():
     default_value = params.get_default_value(k)
@@ -97,6 +107,12 @@ def manager_init() -> UpdateStatus:
 
   get_stopping_speed(params, blocking=True)
   configure_wide_camera(params)
+  # GM 33 Hz cars step +20/-25 by default since 2026-12-21: a stored old 10/15 is cleared to 0 once. Never stops the boot.
+  try:
+    from openpilot.system.manager.gm_steer_delta import clear_old_gm_steer_delta
+    clear_old_gm_steer_delta(params)
+  except Exception:
+    pass
 
   # Create folders needed for msgq
   try:

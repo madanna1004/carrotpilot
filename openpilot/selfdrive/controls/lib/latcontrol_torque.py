@@ -14,6 +14,7 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.common.pid import PIDController
 
 from openpilot.common.params import Params
+from openpilot.common.realtime import DT_CTRL
 from opendbc.car.gm.values import CAR as GM_CAR
 
 # At higher speeds (25+mph) we can assume:
@@ -53,17 +54,155 @@ NNFF_FROGPILOT_PARITY_CARS = tuple(str(platform) for platform in GM_CAR if str(p
 NNFF_LOW_SPEED_ERROR_BLEND_CARS = ("CHEVROLET_TRAILBLAZER",)
 LOW_SPEED_ERROR_BLEND_BP = [55. / 3.6, 65. / 3.6]  # m/s
 LOW_SPEED_ERROR_BLEND_V = [0.3, 1.0]
+# Traverse only (2026-12-18, user request): half of NNFF's high-lateral-acceleration error blend from 55 km/h (full
+# below 45 km/h, linear in between). In hands-off ramp curves at 58-73 km/h (Traverse logs 12/16-17, 1.5-3 m/s^2) the
+# wheel winds and unwinds 5-7 deg at about 1.2 Hz while the plan stays steady: it sticks, then jumps ~10 deg, the
+# angle-based measurement runs ahead of the request and the blended error response pulls the command from the limit to
+# ~0.16 within 0.2 s, and the wheel springs back. Fed the same logged wheel motion, blend 0 about halves the command
+# swing and blend 0.3 leaves ~0.7x; the steering-rate jerk input, the torque-limit P filter and Kp 1.2 change it 3-15%.
+# Closed-loop Mac replay (the Volt model these drives used, ChevroletSteerFF 2; plants fitted per scene): the +20/-25
+# torque rate (12/17) raised the wobble 40-50% in two fast scenes, and half blend cut the wobble beyond the request
+# 0.30 -> 0.12, 0.09 -> 0.06 and 0.26 -> 0.17 m/s^2, lower in 23 of 24 runs with other plants, in mirrored scenes
+# and in a 69 km/h left curve. It also slows the return from a drift: with the model steering back to its path
+# (pure-pursuit approximation) the largest stray from the logged path grew by up to 4 cm inward in the fitted scenes,
+# 6 cm outward in the left curve and 7-8 cm with other plants, while outward strays fell 3-5 cm on average. A 1.5x Ki
+# or keeping the slow part of the blend in full was better on some measures and worse on others. The 43-44 km/h
+# ramps, whose bigger unwinds follow the model's own request, stay nearly stock (their extra inward drift went from
+# +5.5 to +0.4 cm; they pass 45 km/h at times): hence the speed gate. Replay only, not confirmed on the road. Other
+# cars are unchanged; on the Traverse the computation below 1 m/s^2 of desired lateral accel or 45 km/h is the stock
+# one, but an integrator built up in a curve carries over.
+NNFF_ERROR_BLEND_SCALE_CARS = {"CHEVROLET_TRAVERSE": 0.5}
+# Traverse only (2026-12-18, same request), from 55 km/h with the same fade-in and from 1 m/s^2 of desired lateral
+# accel (none below 0.5, so straights and gentle bends keep the stock input): the NN feed-forward's friction input
+# takes the lateral-accel error through a 1 s low-pass instead of as it is. That input works like a smoothed sign of
+# the error (lat_accel_friction_factor ends up 1.0 once the look-ahead jerk is 0): when the stuck wheel jumps and the
+# measurement passes the request, it flips and pulls the feed-forward down by ~0.1-0.17 within 0.2 s, about as much
+# as P. On the logged wheel motion of the fast unwinds, removing that error part cut the command swing ~30% beyond
+# the half blend. Closed-loop replay (same scenes and plants as above), on top of the half blend: wobble beyond the
+# request 0.30 -> 0.07, 0.09 -> 0.06, 0.26 -> 0.11 m/s^2 vs stock in the fitted fast scenes (half blend alone 0.12,
+# 0.06, 0.17), 0.51x of stock over the other plants, 0.34x mirrored. Strays from the logged path vs stock: fitted
+# scenes up to +4.6 cm inward (mean +1.9), the left curve 10-15 cm closer on average, other plants up to +12 out /
+# +14 in. Over every fast curve window of the Mac's full rlogs (16 window x plant runs) the wheel's 1 Hz motion
+# (high-passed wheel angle) about halved and the largest stray fell 0.9 cm on average, but grew by 12-15 cm in one 58 km/h curve with plants fitted
+# on other curves (+2.5 cm with the neighbouring curve's own). Straights above 60 km/h: unchanged (within 0.5 cm).
+# Removing the error part outright gave +15-23 cm, 0.3 s kept more wobble, 1.5-2 s drifted more; gating the change on
+# a wobble detector kept the strays nearer stock but left about twice the wobble. Replay only.
+NNFF_FRICTION_ERROR_TAU_CARS = {"CHEVROLET_TRAVERSE": 1.0}  # s
+NNFF_FRICTION_LP_ACCEL_BP = [0.5, 1.0]  # m/s^2 of desired lateral accel: none of the low-pass below, all of it above
+NNFF_HIGH_SPEED_BP = [45. / 3.6, 55. / 3.6]  # m/s: stock below, the car's change above, linear in between
+# Both Traverse changes above sit behind TraverseCurveSmooth (carrot web, Advanced torque, default on; user request
+# 2026-12-18 so the 12/17 steering stays one switch away). Read at 1 Hz like the other torque settings; a switch fades
+# over 1 s. Off is the stock computation (full blend, friction input = the error itself), as before these changes; an
+# integrator built up before a switch still carries over.
+CURVE_SMOOTH_PARAM = "TraverseCurveSmooth"
+CURVE_SMOOTH_FADE_FRAMES = 100  # 1 s at 100 Hz; counted in whole updates so on and off are exactly 1 and 0
+# Traverse low-speed tight turns (2026-12-18, user request after a 17-19 km/h, ~200 deg turn that took and let go of
+# the wheel four times, 0.8 s apart): the same two changes below 30 km/h (stock from 35, linear in between), behind
+# their own carrot web switch TraverseLowSpeedSmooth (default off), and only while the request holds nearly steady.
+# Holding ~200 deg there takes 2.7-3.0 Nm of the EPS's 3 Nm, so when the car turns 0.05-0.15 m/s^2 more than asked
+# the friction input (0.81 -> 0.50) and the blended error response (+0.2 -> -0.3) flip together, the command falls
+# from the limit to 0.2-0.5, the wheel springs back 15-45 deg and the controller grabs it again. Fed the logged wheel
+# and request of every hands-off turn below 30 km/h with >= 1 m/s^2 asked (316-318, 12/17-18, 35 windows, 190 s;
+# the stock computation had 12 limit-drop-limit cycles where the car had 11), the pair cut them to 3 and the command's
+# 0.8-2 Hz swing 0.118 -> 0.098, but held 0.08 more torque while the request unwinds (a slower release out of the
+# turn); with the steady-request gate below: 2 cycles, 0.103, +0.03 on the way out and +0.006 on the way in. In the
+# closed-loop Mac replay (4 plants fitted on faster driving, which do not reproduce these cycles) the gated change
+# moved the wheel and the path about as stock (largest extra stray +20 cm inward / +39 cm outward, the ungated pair
+# +37 / +39); the torque-limit P filter on top or a slower torque release (-15) did worse there, dropping the blend
+# outright strayed 1-1.5 m. Replay only, not confirmed on the road.
+LOW_SPEED_SMOOTH_PARAM = "TraverseLowSpeedSmooth"
+NNFF_LOW_SPEED_SMOOTH_BP = [30. / 3.6, 35. / 3.6]  # m/s: the change below, stock above, linear in between
+# m/s^3 of |desired lateral accel rate| (0.1 s low-pass): all of the change below, none above (turning in and out)
+NNFF_LOW_SPEED_SMOOTH_RATE_BP = [0.5, 1.0]
+DESIRED_ACCEL_RATE_TAU = 0.1  # s, low-pass of the desired lateral accel's rate of change
+# Traverse turn exits with CustomSteerDelta 20/25 (2026-12-21, user request): letting go of an intersection turn below
+# 40 km/h, P pushes the wheel back toward centre at up to full torque, the wheel spins back at 250-490 deg/s and the
+# opposite torque comes 0.2-0.8 late, so it swings 40-80 deg past centre (316-32b, 12/17-20: 9 of 49 hands-off turn
+# exits went more than 20 deg past, one of them asked by the model). TurnExitDamp (carrot web, default on since 2026-12-21, every GM car):
+# while the wheel turns faster than TURN_EXIT_DAMP_RATE toward centre, or past the target angle, the command loses
+# TURN_EXIT_DAMP_K per deg/s above that rate, against the turning; all of it below 30 km/h, none from 40. The share
+# ramps over TURN_EXIT_DAMP_EDGE deg past centre and past the target, so it never jumps with the angle; toward centre it
+# is dropped while the target lies more than TURN_EXIT_DAMP_NEXT_TURN deg beyond centre (letting go into the next turn
+# the other way) and once the wheel is TURN_EXIT_DAMP_TURN_IN deg past centre with the target as far ahead (a turn in
+# from near centre). Turning in toward a target still ahead, every turn slower than the rate and a wheel the driver
+# holds (steeringPressed; back over 0.3 s after) are untouched, so the 20/25 turn-in stays. Stateless: the switch fades
+# over 1 s like the Traverse switches. Mac replay of the 41 turn exits and 29 turn entries (the logged wheel as the base, only the command
+# change run through a fitted EPS + wheel model, the repo controller and the GM torque limits): the 8 logged >20 deg
+# overshoots 51 -> 40 deg on average (84 deg one, which the model asked for, unchanged), mean overshoot 12.3 -> 9.3 deg,
+# the turn-in lag the same (10.75 deg), the unwind 0.7 deg later; 10/15 instead gives 34 deg on the 8 but 0.7 deg more
+# turn-in lag. Past the target alone did nothing (the toward-centre share does the work). 0.002 did slightly better on
+# the fitted model but worse with a 30% livelier wheel (0.0015 there: 51 -> 43); 0.003 made it worse. Replay only.
+# Every GM car on this torque controller since 2026-12-21 (user request; the GM cars that come up on LatControlPID, the
+# Volt, CT6 ACC and Escalade ESV with NNFF and the custom torque settings off, do not run it and carrot web greys it
+# out there; the GM torque is the same 300 = 3 Nm scale and the EPS answers the same,
+# 3.0 Nm per unit after 50 ms on the Malibu as on the Traverse). In the friends' logs the others do not swing past like
+# this: the Malibu ASCM (51 min below 40 km/h at 10/15) let go faster than 100 deg/s 31 times and stopped at the target
+# every time (0.4 deg past on average; its big swings were S-bends the model asked for), and the replay of its 20 turn
+# exits and 12 entries (its own fitted wheel, half the Traverse's response to torque) came out the same on and off, at
+# 10/15 and at 20/25, the unwind 0.07 deg later. The Bolts had 6 min below 40 km/h (6 fast unwinds, one 12 deg past
+# the target), too little to fit or replay; the Trailblazer none.
+TURN_EXIT_DAMP_PARAM = "TurnExitDamp"
+TURN_EXIT_DAMP_BRANDS = ("gm",)
+TURN_EXIT_DAMP_K = 0.0015      # command (of the +-1 range) per deg/s of wheel rate above TURN_EXIT_DAMP_RATE
+TURN_EXIT_DAMP_RATE = 100.0    # deg/s
+TURN_EXIT_DAMP_EDGE = 10.0     # deg: the share ramps out over this past centre, and in over this past the target
+TURN_EXIT_DAMP_NEXT_TURN = 20.0  # deg: none toward centre once the target lies this far beyond it (linear from 0)
+TURN_EXIT_DAMP_TURN_IN = 2.0   # deg: none toward centre once the wheel is this far past it with the target this far ahead
+TURN_EXIT_DAMP_HANDS_FRAMES = 30  # updates (0.3 s) back after the driver lets go of the wheel (gone at once on a grab)
+# m/s: all of it below, none from 40 km/h (as CarState's float32 vEgo holds it), linear in between
+TURN_EXIT_DAMP_BP = [30. / 3.6, float(np.float32(40. / 3.6))]
+
+
+def turn_exit_damp(v_ego: float, angle: float, rate: float, angle_des: float, angle_offset: float) -> float:
+  """Command to take off for TurnExitDamp (left positive like the command; 0 when it does not apply).
+  angle and angle_des are the measured and target wheel angles (deg, both with the angle offset in), rate deg/s.
+  Continuous in all of them; its product with rate is never negative (it only ever works against the turning)."""
+  fade = float(np.interp(v_ego, TURN_EXIT_DAMP_BP, [1.0, 0.0]))
+  if fade <= 0.0 or not (math.isfinite(rate) and math.isfinite(angle) and math.isfinite(angle_des)):
+    return 0.0
+  if abs(rate) <= TURN_EXIT_DAMP_RATE:
+    return 0.0
+  s = 1.0 if rate > 0.0 else -1.0
+  past_centre = s * (angle - angle_offset)     # < 0 heading for centre, > 0 past it
+  ahead = s * (angle_des - angle)              # > 0 the target still ahead
+  beyond = s * (angle_des - angle_offset)      # > 0 the target on the far side of centre
+  # past centre with the target still ahead is a turn in (from near centre), not an unwind that went past
+  turning_in = float(np.clip(past_centre / TURN_EXIT_DAMP_TURN_IN, 0.0, 1.0)) * \
+               float(np.clip(ahead / TURN_EXIT_DAMP_TURN_IN, 0.0, 1.0))
+  toward_centre = float(np.clip(1.0 - past_centre / TURN_EXIT_DAMP_EDGE, 0.0, 1.0)) * \
+                  float(np.clip(1.0 - beyond / TURN_EXIT_DAMP_NEXT_TURN, 0.0, 1.0)) * (1.0 - turning_in)
+  past_target = float(np.clip(-ahead / TURN_EXIT_DAMP_EDGE, 0.0, 1.0))
+  share = min(1.0, toward_centre + past_target)
+  return fade * share * TURN_EXIT_DAMP_K * s * (abs(rate) - TURN_EXIT_DAMP_RATE)
+
+
+def read_switch(params, key: str, last: bool, car: bool) -> bool:
+  """A controller switch like TraverseCurveSmooth (see LatControlTorque.read_curve_smooth): never read where it
+  switches nothing."""
+  if not car:
+    return False
+  try:
+    value = params.get(key)
+  except Exception:
+    return last
+  if value is None:
+    return last
+  return value is True or (type(value) is int and value == 1)
+
 
 def get_low_speed_factor(v_ego, nn_table):
   # FrogPilot's NNFF (and twilsonco's original) uses the smaller NN low-speed table.
   return np.interp(v_ego, LOW_SPEED_X, LOW_SPEED_Y_NN if nn_table else LOW_SPEED_Y)**2
 
-def get_error_blend_factor(desired_lateral_accel, v_ego, low_speed_scale):
+def get_error_blend_factor(desired_lateral_accel, v_ego, low_speed_scale, car_scale=1.0):
   """Weight of NNFF's error-input response: 0 below 1 m/s^2 of desired lateral accel, 1 above 2 (FrogPilot/
-  sunnypilot). With low_speed_scale (Trailblazer) it is cut to 0.3x up to 55 km/h and back to 1x at 65 km/h."""
+  sunnypilot). With low_speed_scale (Trailblazer) it is cut to 0.3x up to 55 km/h and back to 1x at 65 km/h;
+  car_scale (NNFF_ERROR_BLEND_SCALE_CARS, the Traverse) scales it from 55 km/h, fading in from 45 km/h."""
   factor = float(np.interp(abs(desired_lateral_accel), [1.0, 2.0], [0.0, 1.0]))
   if low_speed_scale:
     factor *= float(np.interp(v_ego, LOW_SPEED_ERROR_BLEND_BP, LOW_SPEED_ERROR_BLEND_V))
+  if car_scale != 1.0:
+    factor *= float(np.interp(v_ego, NNFF_HIGH_SPEED_BP, [1.0, car_scale]))
   return factor
 
 def get_predicted_lateral_jerk(lat_accels, t_diffs):
@@ -166,6 +305,33 @@ class LatControlTorque(LatControl):
     self.nnff_frogpilot_parity = CI.use_nnff and CP.carFingerprint in NNFF_FROGPILOT_PARITY_CARS
     # Trailblazer: lower error-blend weight below 55 km/h (see NNFF_LOW_SPEED_ERROR_BLEND_CARS)
     self.low_speed_error_blend = bool(CI.use_nnff and CP.carFingerprint in NNFF_LOW_SPEED_ERROR_BLEND_CARS)
+    # Traverse: half the error-blend weight from 55 km/h (see NNFF_ERROR_BLEND_SCALE_CARS)
+    self.error_blend_scale = float(NNFF_ERROR_BLEND_SCALE_CARS.get(CP.carFingerprint, 1.0)) if CI.use_nnff else 1.0
+    # Traverse: 1 s low-pass on the friction input's error from 55 km/h (see NNFF_FRICTION_ERROR_TAU_CARS)
+    self.friction_error_tau = float(NNFF_FRICTION_ERROR_TAU_CARS.get(CP.carFingerprint, 0.0)) if CI.use_nnff else 0.0
+    self.friction_error_lp = None
+    # TraverseCurveSmooth: share of both changes in use (1 on, 0 off, one CURVE_SMOOTH_FADE_FRAMES-th per update between)
+    self.curve_smooth_car = self.error_blend_scale != 1.0 or self.friction_error_tau > 0.0
+    self.params = Params()
+    self.curve_smooth_on = False   # what carrot web shows for a missing value; the manager stores the default at start
+    self.curve_smooth_on = self.read_curve_smooth()
+    self.curve_smooth_frames = CURVE_SMOOTH_FADE_FRAMES if self.curve_smooth_on else 0
+    self.curve_smooth_share = self.curve_smooth_frames / CURVE_SMOOTH_FADE_FRAMES
+    # TraverseLowSpeedSmooth: the same changes below 30 km/h, with its own fade (see NNFF_LOW_SPEED_SMOOTH_BP)
+    self.low_smooth_on = False
+    self.low_smooth_on = self.read_low_speed_smooth()
+    self.low_smooth_frames = CURVE_SMOOTH_FADE_FRAMES if self.low_smooth_on else 0
+    self.low_smooth_share = self.low_smooth_frames / CURVE_SMOOTH_FADE_FRAMES
+    self.desired_accel_prev = None
+    self.desired_accel_rate = 0.0
+    self.low_share = 0.0   # this update's share of the low-speed change (speed x request rate x switch fade)
+    # TurnExitDamp: wheel-rate damping out of slow turns (see TURN_EXIT_DAMP_RATE), its own 1 s fade; GM cars only
+    self.turn_exit_car = CP.brand in TURN_EXIT_DAMP_BRANDS
+    self.turn_exit_on = False
+    self.turn_exit_on = self.read_turn_exit_damp()
+    self.turn_exit_frames = CURVE_SMOOTH_FADE_FRAMES if self.turn_exit_on else 0
+    self.turn_exit_share = self.turn_exit_frames / CURVE_SMOOTH_FADE_FRAMES
+    self.turn_exit_hands = 1.0   # 0 while the driver steers, back to 1 over TURN_EXIT_DAMP_HANDS_FRAMES after
     pid_class = FrogPilotWindupPID if self.nnff_frogpilot_parity else PIDController
     self.pid = pid_class(self.torque_params.kp, self.torque_params.ki,
                          k_f=self.torque_params.kf, pos_limit=self.steer_max, neg_limit=-self.steer_max)
@@ -175,7 +341,6 @@ class LatControlTorque(LatControl):
 
     # carrot
     self.frame = 0
-    self.params = Params()
     self.lateralTorqueCustom = self.params.get_int("LateralTorqueCustom")
     self.read_torque_limit_p_filter()
     self.latAccelFactor_default = self.torque_params.latAccelFactor
@@ -256,6 +421,25 @@ class LatControlTorque(LatControl):
     self.torque_params.latAccelOffset = latAccelOffset
     self.torque_params.friction = friction
 
+  def read_curve_smooth(self) -> bool:
+    """TraverseCurveSmooth, read only on the cars with a change to switch. On exactly when carrot web shows it on: the
+    stored value reads true (True from the BOOL key, i.e. b"1"; 1 from the tuning simulator's stand-in Params). Any
+    other stored value is off. No value (never stored, or a read that failed: the native read gives empty for both)
+    and a read that raised keep the last one, so a flaky read never flips it; before the first value that is off, as
+    carrot web shows a missing value (the manager stores the default, on, at every start; a drive logged before the
+    setting existed ran without the change)."""
+    return read_switch(self.params, CURVE_SMOOTH_PARAM, self.curve_smooth_on, self.curve_smooth_car)
+
+  def read_low_speed_smooth(self) -> bool:
+    """TraverseLowSpeedSmooth, read the same way as TraverseCurveSmooth (off before the first value; carrot web shows
+    a missing value off, which is also its default)."""
+    return read_switch(self.params, LOW_SPEED_SMOOTH_PARAM, self.low_smooth_on, self.curve_smooth_car)
+
+  def read_turn_exit_damp(self) -> bool:
+    """TurnExitDamp, read the same way as TraverseCurveSmooth: off until a value is read (manager stores the default,
+    on, at every start before the controls start); never read on other brands."""
+    return read_switch(self.params, TURN_EXIT_DAMP_PARAM, self.turn_exit_on, self.turn_exit_car)
+
   def read_torque_limit_p_filter(self):
     """LatTorqueLimitPFilter (0.01 s, 0 = off, at most 0.6 s) for the FrogPilot-parity PID; other cars keep their
     PID untouched. Params.get casts in Python (a corrupt value becomes the default); get_int's native std::stoi would
@@ -275,6 +459,19 @@ class LatControlTorque(LatControl):
     self.frame += 1
     if self.frame % 100 == 0:
       self.read_torque_limit_p_filter()
+      self.curve_smooth_on = self.read_curve_smooth()
+      self.low_smooth_on = self.read_low_speed_smooth()
+      self.turn_exit_on = self.read_turn_exit_damp()
+    step = 1 if self.curve_smooth_on else -1
+    self.curve_smooth_frames = min(max(self.curve_smooth_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
+    self.curve_smooth_share = self.curve_smooth_frames / CURVE_SMOOTH_FADE_FRAMES
+    step = 1 if self.low_smooth_on else -1
+    self.low_smooth_frames = min(max(self.low_smooth_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
+    self.low_smooth_share = self.low_smooth_frames / CURVE_SMOOTH_FADE_FRAMES
+    step = 1 if self.turn_exit_on else -1
+    self.turn_exit_frames = min(max(self.turn_exit_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
+    self.turn_exit_share = self.turn_exit_frames / CURVE_SMOOTH_FADE_FRAMES
+    self.turn_exit_hands = 0.0 if CS.steeringPressed else min(1.0, self.turn_exit_hands + 1.0 / TURN_EXIT_DAMP_HANDS_FRAMES)
     if self.frame % 10 == 0:
       lateralTorqueCustom = self.params.get_int("LateralTorqueCustom")
       if lateralTorqueCustom > 0:
@@ -299,10 +496,15 @@ class LatControlTorque(LatControl):
     nn_log = None
     if not active:
       output_torque = 0.0
+      steer = -output_torque   # -0.0 as before
       pid_log.active = False
       angle_steers_des = float(CS.steeringAngleDeg)
       if isinstance(self.pid, FrogPilotWindupPID):
         self.pid._p_lowpass = None   # the P filter starts fresh when steering resumes
+      self.friction_error_lp = None
+      self.desired_accel_prev = None
+      self.desired_accel_rate = 0.0
+      self.low_share = 0.0
     else:
       angle_steers_des = math.degrees(VM.get_steer_from_curvature(-desired_curvature, CS.vEgo, params.roll))
       angle_steers_des += params.angleOffsetDeg
@@ -326,6 +528,20 @@ class LatControlTorque(LatControl):
         actual_curvature = np.interp(CS.vEgo, [2.0, 5.0], [actual_curvature_vm, actual_curvature_llk])
         curvature_deadzone = 0.0
       desired_lateral_accel = desired_curvature * CS.vEgo ** 2
+      # how fast the request moves (TraverseLowSpeedSmooth's gate); kept on every car, read only by the switch
+      if self.desired_accel_prev is not None and math.isfinite(desired_lateral_accel) and math.isfinite(self.desired_accel_prev):
+        rate = (desired_lateral_accel - self.desired_accel_prev) / DT_CTRL
+        self.desired_accel_rate += (rate - self.desired_accel_rate) * DT_CTRL / (DESIRED_ACCEL_RATE_TAU + DT_CTRL)
+      elif not math.isfinite(desired_lateral_accel):
+        self.desired_accel_rate = 0.0
+      self.desired_accel_prev = desired_lateral_accel if math.isfinite(desired_lateral_accel) else None
+      low_share = 0.0
+      self.low_share = 0.0
+      if self.low_smooth_share > 0.0:
+        low_share = float(np.interp(CS.vEgo, NNFF_LOW_SPEED_SMOOTH_BP, [1.0, 0.0])) * self.low_smooth_share
+        if NNFF_LOW_SPEED_SMOOTH_RATE_BP is not None:
+          low_share *= float(np.interp(abs(self.desired_accel_rate), NNFF_LOW_SPEED_SMOOTH_RATE_BP, [1.0, 0.0]))
+        self.low_share = low_share
 
       # desired rate is the desired rate of change in the setpoint, not the absolute desired curvature
       # desired_lateral_jerk = desired_curvature_rate * CS.vEgo ** 2
@@ -388,7 +604,12 @@ class LatControlTorque(LatControl):
         torque_from_measurement = self.torque_from_nn(nnff_measurement_input)
 
         pid_log.error = float(torque_from_setpoint - torque_from_measurement)
-        error_blend_factor = get_error_blend_factor(desired_lateral_accel, CS.vEgo, self.low_speed_error_blend)
+        # TraverseCurveSmooth off (share 0): scale 1.0, the stock blend
+        blend_scale = 1.0 + self.curve_smooth_share * (self.error_blend_scale - 1.0)
+        error_blend_factor = get_error_blend_factor(desired_lateral_accel, CS.vEgo, self.low_speed_error_blend,
+                                                    blend_scale)
+        if low_share > 0.0:   # below 35 km/h the factor above holds no Traverse scale (its interp gives 1 there)
+          error_blend_factor *= 1.0 + low_share * (self.error_blend_scale - 1.0)
         if error_blend_factor > 0.0:  # blend in stronger error response when in high lat accel
           nnff_error_input = [CS.vEgo, setpoint - measurement, lateral_jerk_setpoint - lateral_jerk_measurement, 0.0]
           torque_from_error = self.torque_from_nn(nnff_error_input)
@@ -397,7 +618,23 @@ class LatControlTorque(LatControl):
 
         # compute feedforward (same as nn setpoint output)
         error = setpoint - measurement
-        friction_input = self.lat_accel_friction_factor * error + self.lat_jerk_friction_factor * lookahead_lateral_jerk
+        friction_error = error
+        if self.friction_error_tau > 0.0 and not math.isfinite(error):
+          self.friction_error_lp = None   # a bad frame passes as stock does and the low-pass restarts after it
+        elif self.friction_error_tau > 0.0:
+          if self.friction_error_lp is None:
+            self.friction_error_lp = error
+          self.friction_error_lp += (error - self.friction_error_lp) * DT_CTRL / (self.friction_error_tau + DT_CTRL)
+          slow_share = float(np.interp(CS.vEgo, NNFF_HIGH_SPEED_BP, [0.0, 1.0])) * \
+                       float(np.interp(abs(desired_lateral_accel), NNFF_FRICTION_LP_ACCEL_BP, [0.0, 1.0])) * \
+                       self.curve_smooth_share
+          if low_share > 0.0:   # the speed ranges do not overlap; the clip only guards that
+            slow_share = min(1.0, slow_share + low_share * float(np.interp(abs(desired_lateral_accel),
+                                                                            NNFF_FRICTION_LP_ACCEL_BP, [0.0, 1.0])))
+          # TraverseCurveSmooth off: the error itself; the low-pass keeps running so switching on mid-curve is smooth
+          if slow_share > 0.0:
+            friction_error = (1.0 - slow_share) * error + slow_share * self.friction_error_lp
+        friction_input = self.lat_accel_friction_factor * friction_error + self.lat_jerk_friction_factor * lookahead_lateral_jerk
         nn_input = [CS.vEgo, desired_lateral_accel, friction_input, roll] \
                    + past_lateral_accels_desired + future_planned_lateral_accels \
                    + past_rolls + future_rolls
@@ -411,6 +648,7 @@ class LatControlTorque(LatControl):
         nn_log = nn_input + nnff_setpoint_input + nnff_measurement_input
 
       else:
+        self.friction_error_lp = None
         gravity_adjusted_lateral_accel = desired_lateral_accel - roll_compensation
         torque_from_setpoint = self.torque_from_lateral_accel(LatControlInputs(setpoint, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params,
                                                               lateral_jerk_setpoint, lateral_accel_deadzone, friction_compensation=self.use_nnff_lite, gravity_adjusted=False)
@@ -440,12 +678,18 @@ class LatControlTorque(LatControl):
       pid_log.i = float(self.pid.i)
       pid_log.d = float(self.pid.d)
       pid_log.f = float(self.pid.f)
-      pid_log.output = float(-output_torque)
+      steer = -output_torque
+      share = self.turn_exit_share * self.turn_exit_hands   # never against the driver's hands
+      if share > 0.0:   # left positive from here on, like the steering angle and its rate
+        damp = turn_exit_damp(CS.vEgo, CS.steeringAngleDeg, CS.steeringRateDeg, angle_steers_des, params.angleOffsetDeg)
+        steer = float(np.clip(steer - share * damp, -self.steer_max, self.steer_max))
+      pid_log.output = float(steer)   # output + (p + i + d + f) is the damping's share (when neither is clipped)
       pid_log.actualLateralAccel = float(actual_lateral_accel)
       pid_log.desiredLateralAccel = float(desired_lateral_accel)
-      pid_log.saturated = bool(self._check_saturation(self.steer_max - abs(output_torque) < 1e-3, CS, steer_limited_by_controls, curvature_limited))
+      # the command sent (with the damping): the same value as before whenever the damping is off
+      pid_log.saturated = bool(self._check_saturation(self.steer_max - abs(steer) < 1e-3, CS, steer_limited_by_controls, curvature_limited))
       #if nn_log is not None:
       #  pid_log.nnLog = nn_log
 
     # TODO left is positive in this convention
-    return -output_torque,angle_steers_des, pid_log
+    return steer, angle_steers_des, pid_log

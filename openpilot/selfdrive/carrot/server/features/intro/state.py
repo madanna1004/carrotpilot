@@ -78,9 +78,51 @@ REASON_RESTORED = "restored_file"
 REASON_SKIPPED = "skipped"
 REASON_EXISTING = "existing_install"   # written by the upgrade guard, not the user
 
+# Update tour (2026-12-21): a device already in use walks through the intro once after
+# updating to a build whose TOUR_VERSION is newer than the one it last saw. The tour is
+# the preview flow (web api.js isPreview): nothing is written, so a tuned setup is safe.
+# Bump this when the intro changes enough to be worth showing to existing users again.
+TOUR_VERSION = 1
+
 # params_keys.h default for CarSelected3. A device that has booted always has
 # this value until the user picks a real car.
 CAR_SELECTED_UNSET = "MOCK"
+
+# Fresh-install gate (system/manager/hlpilot_setup.py): while set, the device stays
+# offroad and shows a QR to this web app. Finishing the intro clears it.
+SETUP_REQUIRED_PARAM = "HLPilotSetupRequired"
+
+
+def _params():
+  if not HAS_PARAMS or Params is None:
+    return None
+  try:
+    return Params()
+  except Exception:
+    return None
+
+
+def setup_required() -> bool:
+  params = _params()
+  if params is None:
+    return False
+  try:
+    return bool(params.get_bool(SETUP_REQUIRED_PARAM))
+  except Exception:
+    return False
+
+
+def clear_setup_required() -> bool:
+  """Let the device drive. Returns False only when the write failed."""
+  params = _params()
+  if params is None:
+    return True
+  try:
+    if params.get_bool(SETUP_REQUIRED_PARAM):
+      params.put_bool(SETUP_REQUIRED_PARAM, False)
+    return True
+  except Exception:
+    return False
 
 
 def _read_raw() -> Dict[str, Any]:
@@ -149,7 +191,10 @@ def _settings_touched(params: "Params") -> str:
       default = params.get_default_value(name)
       if default is None:
         continue                      # no default -> nothing to compare
-      if _text(params.get(name)) != _text(default):
+      value = params.get(name)
+      if value is None:
+        continue                      # never written: manager has not run yet on a first boot
+      if _text(value) != _text(default):
         return name
     except Exception:
       continue                        # unknown key on this build — skip it
@@ -209,15 +254,30 @@ def read_intro_state() -> Dict[str, Any]:
     "completed": bool(raw.get("completed")),
     "completedAt": raw.get("completedAt") or 0,
     "reason": str(raw.get("reason") or ""),
+    "tourSeen": _int(raw.get("tourSeen")),
   }
 
 
+def _int(value: Any) -> int:
+  try:
+    return int(value or 0)
+  except (TypeError, ValueError):
+    return 0
+
+
 def mark_completed(reason: str = REASON_FINISHED) -> Dict[str, Any]:
+  reason = str(reason or REASON_FINISHED)[:64]
+  # Going through the intro (or restoring a backup in it) is seeing the current tour.
+  # The upgrade guard is not: that device still gets the tour.
+  tour_seen = _int(_read_raw().get("tourSeen"))
+  if reason != REASON_EXISTING:
+    tour_seen = max(tour_seen, TOUR_VERSION)
   data = {
     "version": STATE_VERSION,
     "completed": True,
     "completedAt": int(time.time()),
-    "reason": str(reason or REASON_FINISHED)[:64],
+    "reason": reason,
+    "tourSeen": tour_seen,
   }
   try:
     _write_raw(data)
@@ -225,7 +285,27 @@ def mark_completed(reason: str = REASON_FINISHED) -> Dict[str, Any]:
     # A failed write means the intro shows again next time. Annoying, but the
     # caller must not be blocked from entering the app over it.
     pass
+  # Finished (or restored from a backup): the essential setup is done, so the
+  # device may go onroad. Done even when the file write failed.
+  clear_setup_required()
   return data
+
+
+def mark_tour_seen() -> dict[str, Any]:
+  """The update tour was closed. Only the tour mark changes: completion stays as it was."""
+  raw = _read_raw()
+  raw["tourSeen"] = max(_int(raw.get("tourSeen")), TOUR_VERSION)
+  try:
+    _write_raw(raw)
+  except Exception:
+    pass   # the tour shows once more next time; never block the app over it
+  return read_intro_state()
+
+
+def _after_completed(state: dict[str, Any], reason: str) -> dict[str, Any]:
+  if state.get("tourSeen", 0) < TOUR_VERSION:
+    return {"shouldShow": True, "setupRequired": False, "tour": True, "reason": "updated"}
+  return {"shouldShow": False, "setupRequired": False, "tour": False, "reason": reason}
 
 
 def intro_bootstrap() -> Dict[str, Any]:
@@ -236,14 +316,28 @@ def intro_bootstrap() -> Dict[str, Any]:
   intro takes over.
 
   Side effect: the first time this runs on a device that was already in use,
-  it records completion so the scan never runs again."""
+  it records completion so the scan never runs again.
+
+  setupRequired: a first install the device is waiting on (it stays offroad
+  and shows a QR here). The intro then asks only what driving needs.
+
+  tour: a device already in use that has not seen this build's intro (TOUR_VERSION).
+  The client opens the intro as a read-only walk-through and reports when it closes."""
   state = read_intro_state()
+  if setup_required():
+    if state["completed"]:
+      # The intro was finished but clearing the flag failed then: finish that now.
+      clear_setup_required()
+      return {"shouldShow": False, "setupRequired": False, "tour": False, "reason": state["reason"] or "already_completed"}
+    # The onboarded guard must not run here: a setting changed on the device
+    # would otherwise skip the setup the device is waiting on.
+    return {"shouldShow": True, "setupRequired": True, "tour": False, "reason": "setup_required"}
+
   if state["completed"]:
-    return {"shouldShow": False, "reason": state["reason"] or "already_completed"}
+    return _after_completed(state, state["reason"] or "already_completed")
 
   existing = _looks_already_onboarded()
   if existing:
-    mark_completed(REASON_EXISTING)
-    return {"shouldShow": False, "reason": existing}
+    return _after_completed(mark_completed(REASON_EXISTING), existing)
 
-  return {"shouldShow": True, "reason": "fresh_install"}
+  return {"shouldShow": True, "setupRequired": False, "tour": False, "reason": "fresh_install"}

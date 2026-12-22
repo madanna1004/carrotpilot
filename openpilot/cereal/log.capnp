@@ -188,6 +188,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     lowSpeedLaneDeparture @149;  # carrot: below the minimum steering speed, hands off and close to a lane line (selfdrived low_speed_lane_alert), warning with sound
     compileNowActive @150;  # carrot: Compile now (Carrot Web) stopped the driving models while the internal model compiles in P (system/manager/parked.py), silent
     compileNowRestarting @151;  # carrot: after compile now the driving model is back but its history is still filling (InternalModelSwitching), silent
+    sleepWarning @152;  # commaai fa789752b sleepWarning (@106 there): eyes closed 10 s with the head still, engaged or not
   }
 }
 
@@ -1305,6 +1306,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   cutInEarlyCut @70 :Float32;             # m/s^2 CutInEarlyBrake lowered aTarget by this plan (0: none)
   cutInEarlyTarget @71 :Float32;          # m/s^2 the deceleration it asks for (0: off)
   cutInEarlyTrackId @72 :Int32 = -1;      # radar track id of the car it asks for (-1: off)
+  e2eLong @73 :Bool;                   # E2E longitudinal control drives: the model, set speed, speed cameras, radar leads
 
   solverExecutionTime @35 :Float32;
 
@@ -2335,6 +2337,13 @@ struct DriverMonitoringState {
     pose @5 :Pose;
     wheeltouchFallbackPercent @6 :Int8;
     uncertainOffroadAlertPercent @7 :Int8;
+    alwaysOnSleep @8 :AlwaysOnSleep;
+
+    struct AlwaysOnSleep {
+      warning @0 :Bool;
+      validCount @1 :UInt32;
+      cooldownCount @2 :UInt32;
+    }
 
     struct DistractedTypes {
       pose @0: Bool;

@@ -49,6 +49,7 @@ import {
 import { renderFingerprintSummary } from "./fingerprint/fingerprint_summary.js";
 import { collectApplyFailures, collectRestoredValues, selectProfileApplyValues } from "./profiles/apply_plan.js";
 import { getSettingRiskLevel, renderSettingRiskBadge } from "./risk.js";
+import { evaluateSettingInactive, settingInactiveDependencies } from "./inactive.js";
 import { highlightSearchText } from "./search/highlight.js";
 import { filterSettingSearchEntries, isProfileSearchScope, normalizeSearchScope } from "./search/entries.js";
 import { renderSettingSearchResults } from "./search/results.js";
@@ -61,6 +62,7 @@ import {
   renderSettingsEmptyState,
   renderSettingsGroupList,
 } from "./dom_renderer.js";
+import * as beginnerSettings from "./beginner.js";
 import { createSettingsStore } from "./store.js";
 import { createSettingValueCache } from "./value_cache.js";
 import { installSettingsExtensionRegistry } from "./extensions/registry.js";
@@ -141,6 +143,7 @@ export function installSettingsRuntimeFacade(target = globalThis, options = {}) 
     }),
     fingerprint: Object.freeze({ renderSummary: renderFingerprintSummary }),
     risk: Object.freeze({ level: getSettingRiskLevel, renderBadge: renderSettingRiskBadge }),
+    inactive: Object.freeze({ evaluate: evaluateSettingInactive, dependencies: settingInactiveDependencies }),
     popular: Object.freeze({
       normalizeNumeric: normalizePopularNumericValue,
       isInRange: isPopularValueInRange,
@@ -167,6 +170,8 @@ export function installSettingsRuntimeFacade(target = globalThis, options = {}) 
       renderGroupList: renderSettingsGroupList,
     }),
     values: createSettingValueCache(),
+    // Beginner mode: the curated rows and the curve-hug / gap number controls (beginner.js).
+    beginner: Object.freeze({ ...beginnerSettings }),
     extensions,
   });
   const installation = Object.freeze({ store, runtime });

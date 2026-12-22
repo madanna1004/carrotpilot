@@ -354,7 +354,8 @@ function bootstrapWebStartPage(source = "app") {
 
   if (shouldGateOnIntro(source)) {
     try {
-      window.CarrotIntroShell.open();
+      // tour: a device already in use sees the intro once after an update, as a read-only walk-through.
+      window.CarrotIntroShell.open({ tour: window.__CARROT_BOOTSTRAP__?.intro?.tour === true });
       /* Not marked as bootstrapped: the intro calls back with
          bootstrapWebStartPage("intro") once it is done, and that call does
          the real page setup. */
@@ -384,6 +385,12 @@ function bootstrapWebStartPage(source = "app") {
 
   if (startPage === prevPage && PAGE_ELEMENTS[startPage] && !PAGE_ELEMENTS[startPage].hidden) {
     runPageEnter(startPage, prevPage, false);
+  }
+  // A log-sending walk-through the intro queued before a reboot picks up here (intro/coach_logs.js).
+  try {
+    window.CarrotLogsCoach?.resumePending?.();
+  } catch (err) {
+    console.error("[intro] logs coach resume failed", err);
   }
   return startPage;
 }

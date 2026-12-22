@@ -16,13 +16,15 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.params import Params
 from openpilot.common.filter_simple import MyMovingAverage
 from openpilot.system.hardware import PC, TICI
+from openpilot.system.timezone_helper import apply_timezone
+from openpilot.system.zone_file import LOCALTIME_PATH
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.pass_conditions import ROAD_MAX_NS
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
-from openpilot.selfdrive.carrot.deceleration_source import deceleration_candidates
+from openpilot.selfdrive.carrot.deceleration_source import deceleration_candidates, e2e_speed_camera_cap
 from openpilot.selfdrive.navdy.navigation import NavigationReader
 from openpilot.selfdrive.navdy.policy import read_navigation_pair
 from openpilot.selfdrive.carrot.lane_index import LaneIndexEstimator, fill_lane_estimate
@@ -260,6 +262,7 @@ class CarrotServ:
     self.gas_override_speed = 0
     self.gas_pressed_state = False
     self.speed_event_gas_pressed = False
+    self.gas_floor_vision = False   # the floor was taken by a new press while the vision curve set the target
     self.source_last = "none"
     self.route_preview_curve = 0
     self.school_zone_gas_override_started_at = None
@@ -784,6 +787,13 @@ class CarrotServ:
     if capped < desired_speed:
       return capped, capped_source
     return desired_speed, source
+
+  @staticmethod
+  def _e2e_long(sm) -> bool:
+    try:
+      return bool(sm.alive['longitudinalPlan'] and sm['longitudinalPlan'].e2eLong)
+    except (AttributeError, KeyError, TypeError):
+      return False
 
   def _apply_speed_source_gas_floor(self, CS, desired_speed, source, v_ego_kph, road_speed_limit_changed):
     speed_event_gas_rising = CS.gasPressed and not self.speed_event_gas_pressed
@@ -2072,9 +2082,20 @@ class CarrotServ:
     section_selected = section_speed < 250 and section_speed <= sdi_speed
     if section_selected:
       self.active_carrot = 4
-    sdi_source = ("cam" if camera_holding else "bump" if self.xSpdType == 22 else "section" if self.xSpdType == 4 else
-                  "police" if self.xSpdType == 100 else
-                  "waze" if self.xSpdType == 101 else "cam")
+    # Named from the SDI this frame's sdi_speed was computed from, not a newer one the receiver thread just wrote
+    # (Codex review 2026-12-21: a bump's speed could go out as a camera, or a camera's as a bump).
+    sdi_source = ("cam" if camera_holding else "bump" if spd_type == 22 else "section" if spd_type == 4 else
+                  "police" if spd_type == 100 else
+                  "waze" if spd_type == 101 else "cam")
+    # A camera not passed yet, merged into sdi_speed under a lower next item (a bump 22 m on, its hold 10 m short of
+    # the camera): published on its own too, since E2E longitudinal control keeps only speed cameras (Codex review
+    # 2026-12-21). Control (speed_n_sources) is unchanged.
+    if rear_camera_speed <= camera_pass_speed:
+      hidden_camera_speed, hidden_camera_remaining = rear_camera_speed, rear_camera_remaining
+    else:
+      hidden_camera_speed, hidden_camera_remaining = camera_pass_speed, camera_pass_remaining_m
+    hidden_camera = (hidden_camera_speed < 250 and sdi_source != "cam" and
+                     hidden_camera_speed >= sdi_speed)
     speed_n_sources = [
       (atc_desired, "atc"),
       (atc_desired_next, "atc2"),
@@ -2119,7 +2140,7 @@ class CarrotServ:
         display_targets['atc2'] = atc_speed_next
     if legacy_sdi_active or camera_holding:
       display_targets[sdi_source] = (rear_camera_speed if rear_camera_holding else
-                                     camera_pass_speed if camera_pass_holding else self.xSpdLimit)
+                                     camera_pass_speed if camera_pass_holding else spd_limit)
     if section_speed < 250:
       display_targets['section'] = section_speed
     if vehicle_speed_camera_active:
@@ -2140,16 +2161,25 @@ class CarrotServ:
       display_targets['route'] = max(route_preview_target, self.autoCurveSpeedLowerLimit)
     display_distances = {'atc': self.xDistToTurn, 'atc2': self.xDistToTurnNext,
                          sdi_source: (rear_camera_remaining if rear_camera_holding else
-                                      camera_pass_remaining_m if camera_pass_holding else max(0.0, self.xSpdDist))}
+                                      camera_pass_remaining_m if camera_pass_holding else max(0.0, spd_dist))}
     if section_speed < 250:
       display_distances['section'] = section_distance
     if CS is not None:
       display_distances.update(hda=CS.speedLimitDistance, hda_bump=CS.speedBumpDistance)
+    # Only while E2E drives (the badge shows the camera it slows for); ACC's badge and Navdy stay as they were
+    # (Codex review 2026-12-21).
+    hidden_camera_shown = hidden_camera and self._e2e_long(sm)
+    if hidden_camera_shown:
+      display_targets["cam"] = hidden_camera_speed
+      display_distances["cam"] = hidden_camera_remaining
     display_candidates = deceleration_candidates(
-      speed_n_sources + ([(turn_desire_speed, "turn")] if turn_desire_speed < 250 else []),
+      speed_n_sources + ([(turn_desire_speed, "turn")] if turn_desire_speed < 250 else []) +
+      ([(hidden_camera_speed, "cam")] if hidden_camera_shown else []),
       display_targets, display_distances)
+    e2e_cameras = speed_n_sources + ([(hidden_camera_speed, "cam")] if hidden_camera else [])
 
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
+    lowest_source = source   # what an accelerator floor this frame is taken against
 
     # The route preview stays the winning source across consecutive corners; an accelerator floor taken in one corner
     # must not carry into the next, as it would not for the vision curve (which goes to no limit between corners).
@@ -2158,14 +2188,37 @@ class CarrotServ:
       if self.source_last == "route":
         self.gas_override_speed = 0
 
-    if CS is not None:
+    e2e_floor = None
+    if CS is None:
+      self.gas_floor_vision = False
+    else:
+      gas_rising = CS.gasPressed and not self.speed_event_gas_pressed
+      lowest = (desired_speed, source)
       desired_speed, source = self._apply_speed_source_gas_floor(
         CS, desired_speed, source, v_ego_kph, road_speed_limit_changed,
       )
       if source == "gas":
-        # Cameras and sections are never overridden by an accelerator floor, even
-        # when a lower curve or bump target owned the cap when the pedal was pressed.
-        hard = [item for item in speed_n_sources if item[1] in ("cam", "section", "police") and item[0] < 250]
+        e2e_floor = desired_speed
+      # source_last is now this cycle's lowest source under the floor. The floor lifts the vision curve speed only when
+      # a new press took it while that speed held the car (as before: the floor starts from the speed then, also over
+      # a floor left from a press held into the vision curve, or on the cycle the source turned to it); not when it was
+      # taken against a map curve, a limit or a turn, nor when a press held from then carries over to the vision speed.
+      vision = min((item[0] for item in speed_n_sources if item[1] == "vturn"), default=250.0)
+      if (gas_rising and self.source_last == "vturn" and vision < v_ego_kph and not CS.brakePressed
+          and CS.vEgo >= 0.1 and vision <= 150):
+        self.gas_override_speed = v_ego_kph
+        self.gas_floor_vision = True
+        desired_speed, source = (v_ego_kph, "gas") if lowest[0] < v_ego_kph else lowest
+      elif self.gas_override_speed <= 0 or self.source_last != "vturn":
+        self.gas_floor_vision = False
+      if source == "gas":
+        # Cameras and sections are never overridden by an accelerator floor, even when a lower curve or bump target
+        # owned the cap when the pedal was pressed. Nor is the vision curve, but for the floor above: the camera sees
+        # the curve the car is about to drive. 2026-12-20 16:01: a 1 s press 65 m before a ramp the map gave 43 km/h
+        # held 54 through it while the vision speed fell to 45; the steering torque sat at its limit and the driver
+        # braked.
+        hard = [item for item in speed_n_sources if item[0] < 250 and (
+          item[1] in ("cam", "section", "police") or (item[1] == "vturn" and not self.gas_floor_vision))]
         if hard:
           hard_speed, hard_source = min(hard, key=lambda x: x[0])
           if hard_speed < desired_speed:
@@ -2244,6 +2297,8 @@ class CarrotServ:
     msg.carrotMan.desiredSpeed = int(desired_speed)
     msg.carrotMan.desiredSource = source
     msg.carrotMan.decelerationCandidates = display_candidates
+    msg.carrotMan.speedCameraKph, msg.carrotMan.speedCameraSource = e2e_speed_camera_cap(
+      e2e_cameras, e2e_floor, lowest_source)
     self._publish_lane_estimate(msg.carrotMan, CS, navdy_selected)
     vehicle_navi_active, vehicle_navi_speed, vehicle_navi_section_active = self._vehicle_navigation_display(CS)
     msg.carrotMan.vehicleNaviActive = vehicle_navi_active
@@ -2420,52 +2475,18 @@ class CarrotServ:
       source = 'network-v1' if self._external_navigation_connected() else 'mapbox'
     return self.model_routes.publish(source, pm)
 
-  def _update_system_time(self, epoch_time_remote, timezone_remote):
-    epoch_time = int(time.time())
-    if epoch_time_remote > 0:
-      epoch_time_offset = epoch_time_remote - epoch_time
-      print(f"epoch_time_offset = {epoch_time_offset}")
-      if abs(epoch_time_offset) > 60:
-        os.system(f"sudo timedatectl set-timezone {timezone_remote}")
-        formatted_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(epoch_time_remote))
-        print(f"Setting system time to: {formatted_time}")
-        os.system(f'sudo date -s "{formatted_time}"')
-
   def set_time(self, epoch_time, timezone):
     import datetime
     new_time = datetime.datetime.utcfromtimestamp(epoch_time)
-    localtime_path = "/data/etc/localtime"
-
-    no_timezone = False
-    try:
-      if os.path.getsize(localtime_path) == 0:
-        no_timezone = True
-    except (FileNotFoundError, OSError):
-      no_timezone = True
-
     diff = datetime.datetime.utcnow() - new_time
-    if abs(diff) < datetime.timedelta(seconds=10) and not no_timezone:
-      #print(f"Time diff too small: {diff}")
+    close = abs(diff) < datetime.timedelta(seconds=10)
+    if close and not LOCALTIME_PATH.is_symlink() and LOCALTIME_PATH.is_file() and LOCALTIME_PATH.stat().st_size:
       return
 
-    print(f"Setting time to {new_time}, diff={diff}")
-    zoneinfo_path = f"/usr/share/zoneinfo/{timezone}"
-    if os.path.exists(localtime_path) or os.path.islink(localtime_path):
-        try:
-            subprocess.run(["sudo", "rm", "-f", localtime_path], check=True)
-            print(f"Removed existing file or link: {localtime_path}")
-        except subprocess.CalledProcessError as e:
-            print(f"Error removing {localtime_path}: {e}")
-            return
-    try:
-        subprocess.run(["sudo", "ln", "-s", zoneinfo_path, localtime_path], check=True)
-        print(f"Timezone successfully set to: {timezone}")
-        # 앱이 보낸 타임존은 최고 우선순위로 기록 -> timed.py의 wifi/gps 추정이 덮어쓰지 않음
-        self.params.put("TimezoneName", timezone)
-        self.params.put("TimezoneSource", "app")
-    except subprocess.CalledProcessError as e:
-        print(f"Failed to set timezone to {timezone}: {e}")
-
+    if not apply_timezone(timezone, "app", self.params):
+      return
+    if close:
+      return
 
     try:
       subprocess.run(f"TZ=UTC date -s '{new_time}'", shell=True, check=True)
@@ -2507,8 +2528,6 @@ class CarrotServ:
 
         if not PC:
           self.set_time(int(epoch), timezone_remote)
-
-      #self._update_system_time(int(json.get("epochTime")), timezone_remote)
 
     if "carrotCmd" in json:
       #print(json.get("carrotCmd"), json.get("carrotArg"))

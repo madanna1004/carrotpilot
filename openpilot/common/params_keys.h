@@ -175,6 +175,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SearchInput", {PERSISTENT, INT}},
 
     {"CarSelected3", {PERSISTENT, STRING, "MOCK"}},
+    // Fresh install: offroad until the essential setup on Carrot Web is done (system/manager/hlpilot_setup.py).
+    // No default on purpose: unset = not decided yet.
+    {"HLPilotSetupRequired", {PERSISTENT, BOOL}},
     {"SupportedCars", {PERSISTENT, STRING}},
     {"SupportedCars_gm", {PERSISTENT, STRING}},
     {"SupportedCars_toyota", {PERSISTENT, STRING}},
@@ -429,10 +432,14 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LateralTorqueKf", {PERSISTENT, INT, "100"}},
     {"LateralTorqueKd", {PERSISTENT, INT, "0"}},
     {"LatTorqueLimitPFilter", {PERSISTENT, INT, "0"}},
+    {"TraverseCurveSmooth", {PERSISTENT, BOOL, "1"}},
+    {"TraverseLowSpeedSmooth", {PERSISTENT, BOOL, "0"}},
+    {"TurnExitDamp", {PERSISTENT, BOOL, "1"}},
 
     {"CustomSteerMax", {PERSISTENT, INT, "0"}},
     {"CustomSteerDeltaUp", {PERSISTENT, INT, "0"}},
     {"CustomSteerDeltaDown", {PERSISTENT, INT, "0"}},
+    {"GmSteerDelta1015Cleared", {PERSISTENT, INT, "0"}},  // one-time clear of the old GM 10/15, bits per key (system/manager/gm_steer_delta.py)
     {"CustomSteerDeltaUpLC", {PERSISTENT, INT, "0"}},
     {"CustomSteerDeltaDownLC", {PERSISTENT, INT, "0"}},
 
@@ -450,6 +457,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"BoltPedalLongMode", {PERSISTENT, INT, "1"}},
     {"BoltLowSpeedBrake", {PERSISTENT, INT, "2"}},
     {"Lead2Predecel", {PERSISTENT, INT, "0"}},
+    {"ExperimentalAutospeed", {PERSISTENT, INT, "0"}},
     {"CutInEarlyBrake", {PERSISTENT, INT, "0"}},
     {"CarrotVisionEnabled", {PERSISTENT, BOOL, "0"}},
     {"Rc2RemoteControl", {CLEAR_ON_MANAGER_START, BOOL, "0"}},
@@ -469,7 +477,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ActivateCruiseAfterBrake", {CLEAR_ON_MANAGER_START, INT, "0"}},
 
     {"CustomSR", {PERSISTENT, INT, "0"}},
-    {"SteerRatioRate", {PERSISTENT, INT, "100"}},
+    {"SteerRatioRate", {PERSISTENT, INT, "80"}},
     {"VehicleMass", {PERSISTENT, INT, "0"}},
     {"VehicleCenterToFrontRatio", {PERSISTENT, FLOAT, "0"}},
 

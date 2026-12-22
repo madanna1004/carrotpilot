@@ -385,6 +385,27 @@ class Controls:
 
     return CC, lac_log
 
+  def update_steer_limited(self, CC, CS):
+    # Whether the car side cut this frame's steering request; it freezes the lateral integrator next frame. Also
+    # judged while Always Lateral steers without an engagement (CC.latActive with selfdriveState inactive), as
+    # sunnypilot does under MADS: judged only while engaged, the value froze at the last engaged frame for the whole
+    # lateral-only drive. Bolt 2efbab78 on 2026-12-18 kept it True, so the torque integrator sat at -0.045 for two
+    # 1-minute segments (#71, #72: 8.6 s and 2.5 s of turning 0.55-0.73 m/s^2 more than asked with no torque to
+    # unwind); Bolt 9044720b kept it False, so the integrator never froze while the steering rate limit cut the torque.
+    if not (self.sm['selfdriveState'].active or CC.latActive):
+      return
+    CO = self.sm['carOutput']
+    if self.is_vw_meb:
+      # VW MEB: 곡률로 액추에이션하므로 곡률 기반으로 steer_limited 계산 (infiniteCable2 curvatureDEPRECATED 분기와 동일).
+      # carrot 기본 angle 분기는 steeringAngleDeg(미사용 출력) 기준이라 우리 곡률 제한을 반영 못 함.
+      self.steer_limited_by_safety = abs(CC.actuators.curvature - CO.actuatorsOutput.curvature) * CS.vEgo ** 2 > \
+                                            LAT_CURVATURE_SATURATION_ACCEL
+    elif self.CP.steerControlType == car.CarParams.SteerControlType.angle:
+      self.steer_limited_by_safety = abs(CC.actuators.steeringAngleDeg - CO.actuatorsOutput.steeringAngleDeg) > \
+                                            STEER_ANGLE_SATURATION_THRESHOLD
+    else:
+      self.steer_limited_by_safety = abs(CC.actuators.torque - CO.actuatorsOutput.torque) > 1e-2
+
   def publish(self, CC, lac_log):
     CS = self.sm['carState']
 
@@ -419,7 +440,8 @@ class Controls:
     hudControl = CC.hudControl
 
     hudControl.activeCarrot = self.sm['carrotMan'].activeCarrot
-    hudControl.atcDistance = self.sm['carrotMan'].xDistToTurn
+    # E2E longitudinal control leaves turns to the model: no turn distance for Hyundai's carrot cruise turn braking
+    hudControl.atcDistance = 0 if getattr(self.sm['longitudinalPlan'], 'e2eLong', False) else self.sm['carrotMan'].xDistToTurn
 
     # VW MEB(ID.4/ID.5) 계기판 내비 표시용 - ID.4 선택 시 자동 (토글 없음).
     # carrot_serv의 SDI/ATC/커브 데이터를 hudControl로 전달하고, VW carcontroller가
@@ -523,18 +545,7 @@ class Controls:
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture
 
-    if self.sm['selfdriveState'].active:
-      CO = self.sm['carOutput']
-      if self.is_vw_meb:
-        # VW MEB: 곡률로 액추에이션하므로 곡률 기반으로 steer_limited 계산 (infiniteCable2 curvatureDEPRECATED 분기와 동일).
-        # carrot 기본 angle 분기는 steeringAngleDeg(미사용 출력) 기준이라 우리 곡률 제한을 반영 못 함.
-        self.steer_limited_by_safety = abs(CC.actuators.curvature - CO.actuatorsOutput.curvature) * CS.vEgo ** 2 > \
-                                              LAT_CURVATURE_SATURATION_ACCEL
-      elif self.CP.steerControlType == car.CarParams.SteerControlType.angle:
-        self.steer_limited_by_safety = abs(CC.actuators.steeringAngleDeg - CO.actuatorsOutput.steeringAngleDeg) > \
-                                              STEER_ANGLE_SATURATION_THRESHOLD
-      else:
-        self.steer_limited_by_safety = abs(CC.actuators.torque - CO.actuatorsOutput.torque) > 1e-2
+    self.update_steer_limited(CC, CS)
 
     # TODO: both controlsState and carControl valids should be set by
     #       sm.all_checks(), but this creates a circular dependency

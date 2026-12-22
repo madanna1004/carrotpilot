@@ -17,7 +17,9 @@ CarrotIntro.register({
   id: "hda",
   file: "step3_hda.js",
   flow: true,
+  essential: true,
   hkgOnly: true,
+  skippable: true,
 
   render(el) {
     const { t, ctx } = CarrotIntro;
@@ -39,7 +41,7 @@ CarrotIntro.register({
       opt.addEventListener("click", () => {
         ctx.hda = Number(opt.dataset.hda);
         CarrotIntroApi.setHda(ctx.hda).catch(() => {});
-        CarrotIntroShell.pick(opt, "control");
+        CarrotIntroShell.pick(opt, CarrotIntro.nextAfter("hda") || "legal");
       });
     });
   },

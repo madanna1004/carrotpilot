@@ -2,7 +2,7 @@
 import math
 from typing import NamedTuple
 
-from openpilot.selfdrive.carrot.deceleration_source import DECELERATION_SOURCE_LABELS
+from openpilot.selfdrive.carrot.deceleration_source import DECELERATION_SOURCE_LABELS, SPEED_CAMERA_SOURCES, speed_camera_pick
 
 
 class DecelerationState(NamedTuple):
@@ -30,9 +30,29 @@ class DecelerationPick(NamedTuple):
   target_kph: float   # where this slowdown ends (the curve/camera speed), else its current cap
 
 
+# The comma screens' badge while E2E longitudinal control drives and nothing slows the car: a white "E2E" in the place a
+# camera or curve badge takes (2026-12-21, the owner). Phase 'e2e' is neither waiting, slowing nor done: plain white.
+E2E_BADGE = DecelerationState('E2E', 'e2e', 'e2e')
+
+
+def e2e_driving(selfdrive, control, plan) -> bool:
+  """E2E longitudinal control is engaged and in control (not overridden by the accelerator)."""
+  return bool(getattr(selfdrive, 'enabled', False) and getattr(control, 'longActive', False)
+              and getattr(plan, 'e2eLong', False))
+
+
 def deceleration_state(car, selfdrive, control, plan, carrot) -> DecelerationState | None:
   pick = deceleration_pick(car, selfdrive, control, plan, carrot)
   return pick.state if pick is not None else None
+
+
+def badge_pick(car, selfdrive, control, plan, carrot) -> DecelerationPick | None:
+  """deceleration_pick for the comma screens' badge (C4, C3 NewUi): the E2E badge when E2E drives and there is no
+  slowdown to show. carrot may be None (no fresh carrotMan): then only the E2E badge can show."""
+  pick = deceleration_pick(car, selfdrive, control, plan, carrot) if carrot is not None else None
+  if pick is None and e2e_driving(selfdrive, control, plan):
+    return DecelerationPick(E2E_BADGE, 0.0)
+  return pick
 
 
 def deceleration_pick(car, selfdrive, control, plan, carrot) -> DecelerationPick | None:
@@ -62,14 +82,24 @@ def deceleration_pick(car, selfdrive, control, plan, carrot) -> DecelerationPick
     distance = _number(getattr(candidate, 'distanceM', -1))
     distance = distance if math.isfinite(distance) and distance >= 0 else math.inf
     candidates.append((source, cap, final, distance))
+  # E2E longitudinal control: only speed cameras lower the planner's set speed (cruiseTarget); the model handles the
+  # rest, so those are not slowdowns of this car (longitudinal_planner.py, 2026-12-21).
+  e2e = bool(getattr(plan, 'e2eLong', False))
+  if e2e:
+    candidates = [candidate for candidate in candidates if candidate[0] in SPEED_CAMERA_SOURCES]
   if not candidates:
     return None
 
   selected_source = _source(getattr(carrot, 'desiredSource', ''))
-  overridden = getattr(car, 'gasPressed', False) or getattr(car, 'brakePressed', False) or selected_source == 'gas'
+  # In E2E an accelerator floor overrides only when it lifted the camera cap itself, not ACC's floor over a curve or
+  # bump the planner ignores (Codex review 2026-12-21: a camera cap applied showed as waiting).
+  floored = speed_camera_pick(carrot)[1] == 'gas' if e2e else selected_source == 'gas'
+  overridden = getattr(car, 'gasPressed', False) or getattr(car, 'brakePressed', False) or floored
 
   def is_applied(candidate):
     source, cap, _, _ = candidate
+    if e2e:
+      return not overridden and cap < selected and abs(applied_target - cap) <= 1.0
     return (not overridden and source == selected_source and desired < selected and
             abs(cap - desired) < 1.01 and abs(applied_target - desired) <= 1.0)
 
@@ -89,7 +119,7 @@ def deceleration_pick(car, selfdrive, control, plan, carrot) -> DecelerationPick
   applied = is_applied(candidate)
   phase = 'waiting'
   # Match the published integer cap used by the planner, never actual speed.
-  if not overridden and final > 0 and (selected <= final or (applied and desired <= final + 0.1)):
+  if not overridden and final > 0 and (selected <= final or (applied and (cap if e2e else desired) <= final + 0.1)):
     phase = 'complete'
   elif applied:
     phase = 'decelerating'

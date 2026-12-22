@@ -77,6 +77,29 @@ Acceleration spikes shorter than about 0.5 seconds do not release Safe. A change
 
 Manually changing the stored `MyDrivingMode` suspends automatic selection until the planner restarts. The displayed actual mode can differ from the stored choice during automatic operation.
 
+<a id="e2e-long-control"></a>
+### `ExperimentalAutospeed` · E2E longitudinal control (default off)
+
+Acts only when the driver turns on Experimental mode (end-to-end longitudinal). It then leaves speed to the driving model (since 21 December 2026). As in openpilot 1.0, three values are worked out separately and the lowest one is used.
+
+- **Lead safety net:** the acceleration from an MPC that looks only at leads: the car the radar tracks, or the one the camera sees on a car without radar or when the radar has none. It uses openpilot 1.0's spacing: 1.25 s for the aggressive personality and 1.45 s for every other, 2.5 m/s² comfort braking and a 6 m stop distance. This fork's following time, drive mode and stop distance settings are not used. The set speed and traffic stops are not part of this MPC.
+- **Set speed:** an acceleration that eases toward the driver's set speed. When the driver lowers the set speed it slows by at most 0.5 m/s². At a speed camera (fixed, mobile, average speed section or the car's own navigation camera) or a school zone it drops to that limit and slows by up to 2.0 m/s² as before. Navigation lowers it for nothing else. Pressing the accelerator past a camera releases it only for the kinds the pedal releases anyway (the car's navigation camera, section and school zone with `VehicleSpeedCameraControlMode` 2, and Waze alerts); a press over a curve or a speed bump never releases a camera.
+- **Model:** the model's acceleration with two parts of openpilot 1.0 added.
+  - Slowing before curves: when the path's lateral acceleration within the next 6 s (`speed × yaw rate − gravity × road roll`) reaches 2.8 m/s², the model's acceleration is eased down by up to 0.5 m/s², at 0.5 m/s² per second.
+  - Extra acceleration on a clear road: while the plan's 10 s average speed is above the current speed, the standard personality adds +0.15 m/s² and 10% of the acceleration, the aggressive one +0.3 m/s² and 20%. Relaxed personalities add nothing. It drops at once while slowing for a curve or when the plan slows down, and returns over about 1 s once the road clears.
+
+Unless a lead or the set speed is the reason, the model's value is used as is. Stopping and starting at traffic lights, slowing for curves, turns and speed bumps, road speed limits and cut-ins are all left to the model. Signal Assistance Mode (the red-light start hold and traffic-stop preparation), map and vision curve speeds, turn speeds, road limit slowing, cut-in pre-deceleration and early braking, the lead-of-lead response, lead preview, coasting, cruise eco control and the drive mode acceleration table are not used. The set speed does not follow the model speed or the road limit by itself either; it changes only with the driver's buttons.
+
+Driver monitoring slowing an unresponsive driver, the forward collision warning (FCW), and each car's brake and stopping corrections (`LongTuning*`, `VEgoStopping`, `StopBrakeEase` and so on) stay. They help the car follow the acceleration the model asks for.
+
+While it is on and Experimental mode is in use, the settings it does not use are greyed out in the web settings with the reason: acceleration settings 0-6 (`CruiseMaxVals0`-`CruiseMaxVals6`), cruise coasting margin (`CruiseCoastingPercent`), cruise eco control (`CruiseEcoControl`), the five lead response settings (`LeadAccelResponse`, `LeadAccelResponseTF1`-`TF4`), lead-of-lead pre-deceleration (`Lead2Predecel`), early cut-in braking (`CutInEarlyBrake`), the four following times (`TFollowGap1`-`TFollowGap4`), speed TF scale (`SpeedTFFactor`), lane change response (`DynamicTFollowLC`), braking gap margin (`TFollowDecelBoost`), stop distance (`StopDistanceCarrot`), `AChangeCostStarting`, traffic stop distance adjust (`TrafficStopDistanceAdjust`), traffic light detection (`TrafficLightDetectMode`), drive mode and its automatic switching (`MyDrivingMode`, `MyDrivingModeAuto`), curve speed factor and floor (`AutoCurveSpeedFactor`, `AutoCurveSpeedLowerLimit`), turn speed control and route turn factor (`TurnSpeedControlMode`, `MapTurnSpeedFactor`), the three speed bump settings (`AutoNaviSpeedBumpTime`, `AutoNaviSpeedBumpSpeed`, `AutoNaviSpeedBumpEndDistance`), the three automatic set speed changes (`AutoRoadSpeedAdjust`, `AutoSpeedUptoRoadSpeedLimit`, `ApplyModelSpeed`), the automatic turn speed and timing (`AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`), Signal Assistance Mode (`SignalAssistMode`) and Hyundai/Kia cruise turn braking (`CarrotCruiseAtcDecel`). With Experimental mode off, normal cruise uses them again, so they unlock. Right after Experimental mode is switched in the car, the web settings may need to be reopened to show it.
+
+While the model drives this way, the comma screen (comma 4, comma 3 new ui) shows a white `E2E` badge in the deceleration reason badge's place. A speed camera, section enforcement or school zone slowdown takes that place with its own badge (`CAM` and so on). The badge goes away while the accelerator overrides or when disengaged. It is not shown on the Navdy or the external cluster.
+
+While Experimental mode drives, normal cruise's traffic light logic still watches the lights whenever the car is nearly stopped (1 m/s or less). It does not stop the car or alert. So when Experimental mode is turned off at a red, normal cruise already knows the light is red and keeps the car stopped from its first moment. Once the model pulls away faster than that without a green, what it watched is dropped.
+
+With the toggle off, and when the car briefly hands over to end-to-end without Experimental mode (e2ePrepare), it works as before. Nothing changes in normal cruise, while cruise is off, or while the pedals set the speed.
+
 <a id="acceleration-table"></a>
 ## 2. Speed-based acceleration table
 
@@ -94,7 +117,7 @@ Manually changing the stored `MyDrivingMode` suspends automatic selection until 
 
 All range from 1 to 250 in steps of 5, so one step is 0.05 m/s². With the table above, 50 km/h interpolates to about 1.10 m/s². Driving-mode multipliers make that about 0.99 Eco, 0.88 Safe, 1.10 Normal, or 1.32 m/s² High.
 
-This is a ceiling, not the final command. Curve limits, the vehicle interface, safety limits, or a lower desired speed can take priority. The experimental blended planner uses a separate acceleration range; stock-SCC vehicles may see little or no direct effect.
+This is a ceiling, not the final command. Curve limits, the vehicle interface, safety limits, or a lower desired speed can take priority. With [E2E longitudinal control](#e2e-long-control) on in Experimental mode the table is not used and is greyed out in the web settings. The experimental blended planner uses a separate acceleration range; stock-SCC vehicles may see little or no direct effect.
 
 Tune the speed band containing the symptom instead of changing the whole table. Large jumps between adjacent points can produce an abrupt change in acceleration feel while crossing a speed band.
 

@@ -1,7 +1,14 @@
-# carrotpilot WIP-FR
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/hlpilot-wordmark-dark.png">
+    <img src="docs/readme/hlpilot-wordmark-light.png" alt="HLPilot" width="320">
+  </picture>
+</p>
 
-쉐보레 트래버스(GM SDGM)에 comma 4를 달고 매일 타면서 기능을 더해 온 개인 브랜치입니다.
-당근파일럿 [`carrot-wip`](https://github.com/ajouatom/openpilot)을 바탕으로 하고, 2026-10-16에 그 최신 위로 옮긴 뒤 약 930개 커밋을 더했습니다.
+# HLPilot (HL파일럿) · WIP-FR
+
+HL파일럿은 쉐보레 트래버스(GM SDGM)에 comma 4를 달고 매일 타면서 기능을 더해 온 비공식 쉐보레·GM 중심 오픈파일럿입니다.
+**당근파일럿(carrotpilot) [`carrot-wip`](https://github.com/ajouatom/openpilot)에서 갈라져 나온 포크**이고, 2026-10-16에 그 최신 위로 옮긴 뒤 약 930개 커밋을 더했습니다. 2026-12-21에 이름을 당근파일럿에서 HL파일럿으로 바꿨습니다(저장소 주소·브랜치 이름은 그대로).
 대부분 트래버스를 기준으로 만들었고, 일부는 볼트·말리부·트레일블레이저 같은 다른 GM 차에도 들어갑니다.
 
 <p align="center"><img src="docs/readme/cluster-mode3.webp" alt="외장 모니터 모드 3 커스텀 계기판 주행 화면" width="100%"></p>
@@ -36,6 +43,17 @@ i.hyuklee.cc
 
 ## 화면과 디자인
 
+### 전원을 켤 때·시작·빌드 화면
+
+<p align="center"><img src="docs/readme/c4-boot-start-build.png" alt="콤마 4 전원을 켤 때, 시작 중, 빌드 중 화면" width="100%"></p>
+<p align="center"><sub>왼쪽부터 전원을 켤 때, 시작 중, 업데이트 뒤 빌드 중(536×240 실제 크기). 시작·빌드 화면은 맥에서 설치되는 화면 코드로 그렸고, 위쪽 주소는 예시입니다.</sub></p>
+
+- 로고는 HLPilot 글자(Pretendard)입니다. 당근웹 첫 안내에도 같은 로고가 나옵니다.
+- 시작·빌드 화면은 로고 아래 얇은 선이 흐르다가, 빌드할 때는 같은 선이 진행 막대가 됩니다. 빌드 중에는 "약 3분 남음"처럼 예상 남은 시간만 보여 줍니다. 남은 시간은 최근 1분 동안의 진행 속도로 계산합니다.
+- 전원을 켤 때 나오던 comma 로고도 같은 자리의 HLPilot 로고로 바뀝니다. 이 그림은 콤마 OS(AGNOS)의 `/usr/comma/bg.png`라서, 시작할 때 다르면 HL파일럿이 바꿔 넣습니다. 원래 그림은 `/data/hlpilot/bg.comma.png`에 남습니다.
+  - 콤마 OS를 업데이트하면 그 직후 첫 부팅 한 번만 comma 로고가 나옵니다.
+  - 바꾸고 싶지 않으면 `/data/hlpilot/keep-comma-logo` 파일을 만들어 두면 됩니다.
+
 ### C4 주행 화면 (new ui)
 
 당근웹 **화면 › 정보 표시 › new ui**에서 고릅니다.
@@ -58,7 +76,7 @@ i.hyuklee.cc
 - 왜 감속하는지(앞차, 커브, 카메라 등)와 목표 속도를 배지로 보여 줍니다. 앞에 있음 → 줄이는 중 → 도달을 색으로 나눕니다.
 - 정차 중 앞차가 출발하거나 초록불로 바뀌면 3초 알림이 나옵니다.
 - 시동 전 인사, 시동을 끈 뒤 "수고하셨습니다"와 거리·시간 요약, 화면이 부드럽게 바뀌는 효과, 주차·오토홀드 타이머를 Wayon에서 가져왔습니다.
-- C4의 모든 글자는 Wanted Sans입니다.
+- C4 주행 화면의 글자는 Wanted Sans입니다. 로고와 시작·빌드 화면만 Pretendard입니다.
 - C3·C3X는 new ui 1에서 v10-nui 화면을 쓰고, 감속 사유·목표 속도와 NAV 배지가 나옵니다.
 
 <p align="center"><img src="docs/readme/c3-nui.jpg" alt="C3 new ui 1 v10-nui 주행 화면" width="720"></p>
@@ -371,7 +389,7 @@ OBD 포트에 꽂은 블루투스 ELM327 동글로 차의 등을 직접 켜고 �
 
 ## 출처와 라이선스
 
-- comma.ai와 openpilot 기여자들의 [openpilot](https://github.com/commaai/openpilot)(MIT License)과, 그 위에 만든 [carrotpilot](https://github.com/ajouatom/openpilot)을 바탕으로 합니다.
+- HL파일럿은 comma.ai와 openpilot 기여자들의 [openpilot](https://github.com/commaai/openpilot)(MIT License) 위에 만든 [당근파일럿(carrotpilot)](https://github.com/ajouatom/openpilot)의 포크입니다. 두 프로젝트의 저작권·라이선스 표시는 그대로 둡니다. 코드 안의 `carrot` 이름(설정 이름, 당근웹 등)도 당근파일럿에서 온 것이라 그대로 씁니다.
 - 일부 화면·소리·제어 로직은 Wayon/sunnypilot, FrogPilot, StarPilot을 참고하거나 가져왔습니다. 사각지대 차 그림의 라이선스는 [docs/third_party/sunnypilot-bsm-license.md](docs/third_party/sunnypilot-bsm-license.md)에 있습니다.
 - 자세한 내용은 [LICENSE](LICENSE)와 각 구성 요소의 라이선스 표시를 확인하세요.
-- "openpilot"과 comma 하드웨어 이름은 해당 권리자의 것입니다. 이 브랜치는 comma.ai나 carrotpilot 원작자와 제휴하거나 그들의 보증을 받지 않습니다.
+- "openpilot"과 comma 하드웨어 이름은 해당 권리자의 것입니다. HL파일럿은 comma.ai나 당근파일럿(carrotpilot) 원작자와 제휴하거나 그들의 보증을 받지 않습니다.
