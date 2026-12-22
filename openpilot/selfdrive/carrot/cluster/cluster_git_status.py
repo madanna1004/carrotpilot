@@ -11,6 +11,8 @@ from cluster_models import GitBranchStatus
 
 GIT_STATUS_REFRESH_SECONDS = 60.0
 GIT_COMMAND_TIMEOUT_SECONDS = 4.0
+# The remote branch has commits this device has not fetched: behind by an unknown count.
+BEHIND_UNKNOWN = -1
 
 
 def drop_git_worker_realtime_priority() -> None:
@@ -114,15 +116,17 @@ class GitBranchStatusProvider:
         if remote_name is None or remote_branch is None:
             return GitBranchStatus(branch, "missing", "원격 설정 없음")
 
-        remote_exists = self._remote_branch_exists(remote_name, remote_branch)
+        remote_exists, remote_head = self._remote_head(remote_name, remote_branch)
         if remote_exists is False:
             return GitBranchStatus(branch, "missing", "원격에서 삭제됨")
         if remote_exists is None:
             return GitBranchStatus(branch, "unknown", "원격 확인 실패")
 
-        behind_count = self._behind_count(remote_name, remote_branch)
+        behind_count = self._behind_count(remote_head)
         if behind_count is None:
             return GitBranchStatus(branch, "unknown", "pull 확인 실패")
+        if behind_count == BEHIND_UNKNOWN:
+            return GitBranchStatus(branch, "pull", "git pull 가능")
         if behind_count > 0:
             return GitBranchStatus(branch, "pull", f"git pull 가능 +{behind_count}")
         return GitBranchStatus(branch, "ok")
@@ -159,35 +163,33 @@ class GitBranchStatusProvider:
             return []
         return [line.strip() for line in remotes_result.stdout.splitlines() if line.strip()]
 
-    def _remote_branch_exists(self, remote_name: str, remote_branch: str) -> bool | None:
+    def _remote_head(self, remote_name: str, remote_branch: str) -> tuple[bool | None, str]:
         result = self._git(
             "ls-remote",
             "--exit-code",
             "--heads",
             remote_name,
-            remote_branch,
+            f"refs/heads/{remote_branch}",
             timeout_s=self.command_timeout_s,
         )
-        if result.returncode == 0:
-            return True
         if result.returncode == 2:
-            return False
-        return None
+            return False, ""
+        if result.returncode != 0:
+            return None, ""
+        head = result.stdout.split()[0] if result.stdout.split() else ""
+        return True, head
 
-    def _behind_count(self, remote_name: str, remote_branch: str) -> int | None:
-        tracking_ref = f"refs/remotes/{remote_name}/{remote_branch}"
-        fetch_result = self._git(
-            "fetch",
-            "--quiet",
-            "--prune",
-            remote_name,
-            f"+refs/heads/{remote_branch}:{tracking_ref}",
-            timeout_s=self.command_timeout_s,
-        )
-        if fetch_result.returncode != 0:
+    def _behind_count(self, remote_head: str) -> int | None:
+        # No fetch here: Carrot Web's git status already fetches this branch. A
+        # second fetch from the HUD, killed by its 4 s limit whenever the pack is
+        # large, left partial packs and touched .git every minute, which made
+        # the launcher skip staged overlay updates.
+        if not remote_head:
             return None
-
-        result = self._git("rev-list", "--count", f"HEAD..{tracking_ref}", timeout_s=1.0)
+        if self._git("cat-file", "-e", f"{remote_head}^{{commit}}", timeout_s=1.0).returncode != 0:
+            # The branch moved to commits this device has not fetched yet.
+            return BEHIND_UNKNOWN
+        result = self._git("rev-list", "--count", f"HEAD..{remote_head}", timeout_s=1.0)
         if result.returncode != 0:
             return None
         try:
