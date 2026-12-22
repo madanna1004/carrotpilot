@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Any
 
@@ -13,11 +14,19 @@ from .update_notes import collect_update_notes
 REPO_DIR = "/data/openpilot"
 GIT_STATUS_TTL = 600.0
 GIT_STATUS_POLL_INTERVAL = 60.0
-FETCH_TIMEOUT = 25.0
+# A branch that gained a large batch of commits can need a 100+ MB pack. At 25 s
+# the fetch was killed every minute, left its partial tmp_pack_* behind and
+# started over, so the check never succeeded and every attempt touched .git.
+FETCH_TIMEOUT = 180.0
 GIT_TIMEOUT = 8.0
+# After a failed fetch the periodic check waits twice as long each time, up to this.
+FETCH_BACKOFF_MAX = 1800.0
+# A fetch killed by its timeout leaves its partial pack; one this old has no writer.
+STALE_FETCH_PACK_AGE = 600.0
 
 _cache: dict[str, Any] | None = None
 _lock: asyncio.Lock | None = None
+_fetch_failures = 0
 
 
 def _now() -> float:
@@ -43,6 +52,38 @@ def _error_state(message: str, **extra: Any) -> dict[str, Any]:
     "error": message,
     **extra,
   }
+
+
+def _remove_stale_fetch_packs() -> int:
+  """Delete partial packs that killed fetches left in .git/objects/pack.
+
+  Called with the repo lock held, so no fetch of ours is writing one; the age
+  check also leaves alone a pack a foreign git process may still be writing.
+  """
+  pack_dir = os.path.join(REPO_DIR, ".git", "objects", "pack")
+  try:
+    names = os.listdir(pack_dir)
+  except OSError:
+    return 0
+  cutoff = _now() - STALE_FETCH_PACK_AGE
+  removed = 0
+  for name in names:
+    if not name.startswith(("tmp_pack_", "tmp_idx_")):
+      continue
+    path = os.path.join(pack_dir, name)
+    try:
+      if os.path.getmtime(path) < cutoff:
+        os.unlink(path)
+        removed += 1
+    except OSError:
+      pass
+  return removed
+
+
+def next_poll_delay(interval: float = GIT_STATUS_POLL_INTERVAL) -> float:
+  if _fetch_failures <= 0:
+    return interval
+  return min(interval * (2 ** min(_fetch_failures, 10)), max(FETCH_BACKOFF_MAX, interval))
 
 
 async def _git(args: list[str], timeout: float = GIT_TIMEOUT) -> tuple[int, str]:
@@ -108,11 +149,19 @@ async def _read_status() -> dict[str, Any]:
   remote_branch = tracking["remote_branch"]
   upstream = tracking["upstream"]
 
+  global _fetch_failures
   fetch_rc = 0
   fetch_out = ""
   if remote and remote_branch:
+    removed = _remove_stale_fetch_packs()
+    if removed:
+      print(f"[git_status] removed {removed} partial pack(s) left by killed fetches")
     refspec = f"+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}"
-    fetch_rc, fetch_out = await _git(["fetch", "--quiet", remote, refspec], timeout=FETCH_TIMEOUT)
+    # No FETCH_HEAD: nothing here reads it (callers use the tracking ref), and an
+    # unchanged branch then leaves .git untouched, which the launcher's overlay
+    # update check (.git newer than .overlay_init) would otherwise read as a local change.
+    fetch_rc, fetch_out = await _git(["fetch", "--quiet", "--no-write-fetch-head", remote, refspec], timeout=FETCH_TIMEOUT)
+    _fetch_failures = 0 if fetch_rc == 0 else _fetch_failures + 1
 
   if not upstream:
     return {
@@ -195,4 +244,4 @@ async def git_status_loop(interval: float = GIT_STATUS_POLL_INTERVAL, initial_de
       raise
     except Exception as exc:
       print(f"[git_status] periodic check failed: {exc}")
-    await asyncio.sleep(interval)
+    await asyncio.sleep(next_poll_delay(interval))
