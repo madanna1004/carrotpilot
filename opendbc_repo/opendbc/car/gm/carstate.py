@@ -122,6 +122,10 @@ class CarState(CarStateBase):
     self.button_park_brake = 0
     self.button_auto_stop_pressed = False
     self.buttons_idle = False
+    # Bolt without ACC: whether its wheel buttons use the 2018-21 layout (gmcan.create_bolt_cc_cancel), and whether the
+    # newest frame shows them at rest in it
+    self.bolt_cc_button_layout = False
+    self.bolt_cc_buttons_idle = False
     self.auto_stop_off_zero_seen = False
     self.single_pedal_mode = False
     self.pedal_steady = 0.
@@ -178,6 +182,18 @@ class CarState(CarStateBase):
       if acc_state_values and self.ecm_active_frames >= int(1.0 / DT_CTRL):
         self.ecm_resume_ready = True
 
+  def update_bolt_cc_buttons(self, btn) -> None:
+    """Learn the wheel-button layout from the car's own frames at rest; a pressed button or a frame that fits no layout
+    leaves what was learned as it is."""
+    at_rest = int(btn["ACCButtons"]) == CruiseButtons.UNPRESS and not (btn["DistanceButton"] or btn["LKAButton"] or btn["DriveModeButton"])
+    own_layout = not btn["ACCAlwaysOne"] and \
+      int(btn["SteeringButtonChecksum"]) == gmcan.bolt_cc_button_checksum(int(btn["RollingCounter"]), CruiseButtons.UNPRESS)
+    self.bolt_cc_buttons_idle = at_rest and own_layout
+    if self.bolt_cc_buttons_idle:
+      self.bolt_cc_button_layout = True
+    elif at_rest and btn["ACCAlwaysOne"]:
+      self.bolt_cc_button_layout = False
+
   def update(self, can_parsers) -> structs.CarState:
     pt_cp = can_parsers[Bus.pt]
     cam_cp = can_parsers[Bus.cam]
@@ -213,6 +229,9 @@ class CarState(CarStateBase):
       self.buttons_idle = all(int(acc) == CruiseButtons.UNPRESS and not (gap or lka or mode or aso)
                               for acc, gap, lka, mode, aso in frames)
       self.auto_stop_off_zero_seen = any(int(v) == 0 for v in pt_cp.vl_all["SportMode"]["AutoStopOff"])
+
+    if self.CP.carFingerprint == CAR.CHEVROLET_BOLT_CC:
+      self.update_bolt_cc_buttons(pt_cp.vl["ASCMSteeringButton"])
 
     self.pscm_status = copy.copy(pt_cp.vl["PSCMStatus"])
     # GAP_DIST

@@ -39,6 +39,7 @@ GearShifter = structs.CarState.GearShifter
 
 # Camera cancels up to 0.1s after brake is pressed, ECM allows 0.5s
 CAMERA_CANCEL_DELAY_FRAMES = 10
+BOLT_CC_CANCEL_MAX_AGE_NS = 100_000_000  # a Bolt No-ACC cancel follows a wheel-button frame (33 Hz) at most this old
 # Enforce a minimum interval between steering messages to avoid a fault
 MIN_STEER_MSG_INTERVAL_MS = 15
 
@@ -268,6 +269,7 @@ class CarController(CarControllerBase):
     # gap causes the fault is not proven. The minimum steer speed and the torque are unchanged.
     self.prompt_steer_off = CP.carFingerprint == CAR.CHEVROLET_BOLT_CC
     self.last_button_frame = 0
+    self.bolt_cc_cancel_ts = 0  # the real button frame the last Bolt No-ACC cancel followed
     self.cancel_counter = 0
     self.pedal_steady = 0.
 
@@ -1060,7 +1062,9 @@ class CarController(CarControllerBase):
           (self.CP.flags & GMFlags.PEDAL_LONG.value)  # Always cancel stock CC when using pedal interceptor
           or (self.CP.flags & GMFlags.CC_LONG.value and not CC.enabled)  # Cancel stock CC if OP is not active
       ) and CS.out.cruiseState.enabled:
-        if (self.frame - self.last_button_frame) * DT_CTRL > 0.04:
+        if getattr(CS, "bolt_cc_button_layout", False) and self.CP.flags & GMFlags.PEDAL_LONG.value:
+          self._cancel_bolt_cc(CS, can_sends, now_nanos)
+        elif (self.frame - self.last_button_frame) * DT_CTRL > 0.04:
           self.last_button_frame = self.frame
           can_sends.append(gmcan.create_buttons(self.packer_pt, CanBus.POWERTRAIN, (CS.buttons_counter + 1) % 4, CruiseButtons.CANCEL))
 
@@ -1097,6 +1101,20 @@ class CarController(CarControllerBase):
 
     self.frame += 1
     return new_actuators, can_sends
+
+  def _cancel_bolt_cc(self, CS, can_sends, now_nanos):
+    """Switch the stock cruise of a Bolt without ACC off with the frame its own cancel button sends.
+
+    With the pedal, SET and RES start that cruise too, and while it is on it holds its set speed against openpilot's
+    slowing. Same frame and timing as proven on this car with StarPilot (off within 0.1-0.3 s in 15 of 15 cases): one
+    CANCEL per real frame that is at most 100 ms old and has every button at rest, carrying the next counter. Not while
+    the driver brakes or pulls the regen paddle: a cancel while braking can fault the ECM."""
+    ts = CS.cruise_button_ts
+    if CS.bolt_cc_buttons_idle and ts != self.bolt_cc_cancel_ts and fresh(ts, feature_now_ns(now_nanos), BOLT_CC_CANCEL_MAX_AGE_NS) and \
+       not CS.out.brakePressed and not CS.out.regenBraking and (self.frame - self.last_button_frame) * DT_CTRL > 0.04:
+      self.last_button_frame = self.frame
+      self.bolt_cc_cancel_ts = ts
+      can_sends.append(gmcan.create_bolt_cc_cancel(CanBus.POWERTRAIN, (int(CS.buttons_counter) + 1) % 4))
 
   def _read_auto_stop_off(self):
     try:

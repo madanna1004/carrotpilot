@@ -101,6 +101,17 @@ def create_buttons(packer, bus, idx, button, park_brake=None, auto_stop_off=None
   return packer.make_can_msg("ASCMSteeringButton", bus, values)
 
 
+def bolt_cc_button_checksum(counter: int, button: int) -> int:
+  """The wheel-button checksum of a 2018-21 Bolt without ACC: ACCAlwaysOne is 0 and the counter part runs one step behind."""
+  return 0xF0 + ((counter + 3) % 4) * 0x3F0 - ((button - 1) << 4)
+
+
+def create_bolt_cc_cancel(bus, idx):
+  """CANCEL as that car's own button sends it (create_buttons gives the ACCAlwaysOne = 1 layout)."""
+  checksum = bolt_cc_button_checksum(idx, CruiseButtons.CANCEL)
+  return CanData(0x1E1, bytes((0, 0, 0, 0, idx, (CruiseButtons.CANCEL << 4) | (checksum >> 8), checksum & 0xFF)), bus)
+
+
 def create_pscm_status(packer, bus, pscm_status, hands_off=False):
   # Copy of the EPS status for the camera with the hands-on bit forced: 1 hides the camera's
   # "Take Steering" alert, 0 (hands_off) lets the camera raise it. The bit sits in byte 2
