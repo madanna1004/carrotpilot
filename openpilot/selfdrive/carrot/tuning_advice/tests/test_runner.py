@@ -349,7 +349,8 @@ def test_the_traverse_curve_switch_mid_drive_splits_only_traverse_drives(tmp_pat
   assert "TraverseCurveSmooth" in advise.tracked_settings("CHEVROLET_TRAVERSE")
   assert "TraverseCurveSmooth" not in advise.tracked_settings("CHEVROLET_BOLT_EUV")
   assert advise.tracked_settings("CHEVROLET_BOLT_EUV") | \
-    {"TraverseCurveSmooth", "TraverseLowSpeedSmooth", "BoltLowSpeedSmooth"} == set(advise.SETTING_DEFAULTS)
+    {"TraverseCurveSmooth", "TraverseLowSpeedSmooth", "BoltLowSpeedSmooth", "BoltLeftTurnCorrection"} == \
+    set(advise.SETTING_DEFAULTS)
   assert R.tuning_changes(str(tmp_path), start, start + 600, advise.tracked_settings("CHEVROLET_BOLT_EUV")) == []
   changes = R.tuning_changes(str(tmp_path), start, start + 600, advise.tracked_settings("CHEVROLET_TRAVERSE"))
   assert [c["name"] for c in changes] == ["TraverseCurveSmooth"]
@@ -420,18 +421,19 @@ def test_the_turn_exit_switch_is_tracked_on_gm_cars_only(tmp_path):
   assert advise.drive_settings({})["TurnExitDamp"] == 0   # missing: a drive from before the switch, which ran without it
 
 
-def test_the_bolt_low_speed_switch_is_tracked_on_the_bolt_no_acc_only(tmp_path):
-  """BoltLowSpeedSmooth (default on, Bolt No-ACC) splits the analysis like the Traverse switches, on that car only."""
+@pytest.mark.parametrize("name", ["BoltLowSpeedSmooth", "BoltLeftTurnCorrection"])
+def test_the_bolt_switches_are_tracked_on_the_bolt_no_acc_only(tmp_path, name):
+  """The Bolt No-ACC's switches (default on) split the analysis like the Traverse ones, on that car only."""
   import json as _json
   from openpilot.selfdrive.carrot.tuning_advice import advise
   start = 1795490331.0
   (tmp_path / R.PARAM_CHANGES_NAME).write_text(
-    _json.dumps({"ts": start + 200, "name": "BoltLowSpeedSmooth", "prev": True, "next": 0}) + "\n")
-  assert "BoltLowSpeedSmooth" in advise.tracked_settings("CHEVROLET_BOLT_CC")
+    _json.dumps({"ts": start + 200, "name": name, "prev": True, "next": 0}) + "\n")
+  assert name in advise.tracked_settings("CHEVROLET_BOLT_CC")
   changes = R.tuning_changes(str(tmp_path), start, start + 600, advise.tracked_settings("CHEVROLET_BOLT_CC"))
-  assert [c["name"] for c in changes] == ["BoltLowSpeedSmooth"]
-  assert advise.car_settings({"BoltLowSpeedSmooth": "1"}, "CHEVROLET_BOLT_CC")["BoltLowSpeedSmooth"] == 1
+  assert [c["name"] for c in changes] == [name]
+  assert advise.car_settings({name: "1"}, "CHEVROLET_BOLT_CC")[name] == 1
   for other in ("CHEVROLET_BOLT_EUV", "CHEVROLET_BOLT_ACC_PEDAL", "CHEVROLET_TRAVERSE", "HYUNDAI_IONIQ_5", ""):
-    assert "BoltLowSpeedSmooth" not in advise.tracked_settings(other)
+    assert name not in advise.tracked_settings(other)
     assert R.tuning_changes(str(tmp_path), start, start + 600, advise.tracked_settings(other)) == []
-  assert advise.drive_settings({})["BoltLowSpeedSmooth"] == 0   # missing: a drive from before the switch
+  assert advise.drive_settings({})[name] == 0   # missing: a drive from before the switch

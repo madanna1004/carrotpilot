@@ -67,11 +67,12 @@ SETTING_DEFAULTS = {   # carrot_settings.json defaults
   # from before 2026-12-21 and ran without it, as the replay reads a missing value
   "TurnExitDamp": 0,
   "BoltLowSpeedSmooth": 0,   # never suggested; the same, from before 2026-12-26 (the Bolt No-ACC near straight ahead)
+  "BoltLeftTurnCorrection": 0,   # never suggested; the same (the Bolt No-ACC in left turns)
 }
 # settings that change the replay only on these cars: a change of one of them mid-drive on another car is not a reason
 # to cut the analysed part
 CAR_ONLY_SETTINGS = {"TraverseCurveSmooth": ("CHEVROLET_TRAVERSE",), "TraverseLowSpeedSmooth": ("CHEVROLET_TRAVERSE",),
-                     "BoltLowSpeedSmooth": ("CHEVROLET_BOLT_CC",)}
+                     "BoltLowSpeedSmooth": ("CHEVROLET_BOLT_CC",), "BoltLeftTurnCorrection": ("CHEVROLET_BOLT_CC",)}
 # the same for a whole brand, by fingerprint prefix (every GM fingerprint starts with one of these; the controls test
 # checks it against opendbc's GM car list)
 GM_FINGERPRINT_PREFIXES = ("CHEVROLET_", "GMC_", "BUICK_", "CADILLAC_", "HOLDEN_")

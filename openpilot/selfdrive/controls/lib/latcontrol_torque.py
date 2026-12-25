@@ -183,6 +183,26 @@ def bolt_low_speed_cut(v_ego: float, setpoint: float, measurement: float) -> flo
          float(np.interp(abs(setpoint), BOLT_LOW_SPEED_SETPOINT_BP, [1.0, 0.0])) * \
          float(np.interp(abs(measurement), BOLT_LOW_SPEED_MEASURED_BP, [1.0, 0.0]))
 
+# Bolt No-ACC (CHEVROLET_BOLT_CC) in left turns, without NNFF (2026-12-26, user request). comma's NN for the Bolt was
+# fitted on +-3 m/s^2 of input. Past that its torque keeps rising to the right (0.20-0.21 per m/s^2), but to the left it
+# stops at -1.16 from about -3.7 on (-3.0 to -4.6 with the road's tilt). LOW_SPEED_Y takes the setpoint and the
+# measurement there with 40-48 deg of wheel at 10-40 km/h; with both past it their torques are the same, and the P/I
+# correction is 0 however far off the wheel is. In a right turn 4 deg off gets 0.07. BoltLeftTurnCorrection (carrot web,
+# default on) goes on to the left from the NN's torque at -3 with the slope it has to the right, only where that asks
+# for more than the NN does: nothing changes while the NN still answers, the correction never gets smaller or turns
+# round, and a left turn gets what a right one gets. The feed-forward stays as it is. Computed and replayed only.
+BOLT_LEFT_TURN_PARAM = "BoltLeftTurnCorrection"
+BOLT_LEFT_TURN_CARS = (str(GM_CAR.CHEVROLET_BOLT_CC),)   # the EUV and the ACC w Pedal have the same NN weights
+BOLT_LEFT_TURN_LIMIT = -3.0   # m/s^2 of input (left negative): the edge of what the NN was fitted on
+BOLT_LEFT_TURN_SLOPE = 0.21   # torque per m/s^2: the NN's own to the right of +3 (0.203-0.213)
+
+
+def bolt_left_turn_torque(accel: float, torque: float, torque_at_limit: float) -> float:
+  """The NN's torque for accel, carried on past BOLT_LEFT_TURN_LIMIT where the NN itself stops answering."""
+  if not accel < BOLT_LEFT_TURN_LIMIT:
+    return torque
+  return min(torque, torque_at_limit + BOLT_LEFT_TURN_SLOPE * (accel - BOLT_LEFT_TURN_LIMIT))
+
 
 def turn_exit_damp(v_ego: float, angle: float, rate: float, angle_des: float, angle_offset: float) -> float:
   """Command to take off for TurnExitDamp (left positive like the command; 0 when it does not apply).
@@ -369,6 +389,13 @@ class LatControlTorque(LatControl):
     self.bolt_low_on = self.read_bolt_low_speed()
     self.bolt_low_frames = CURVE_SMOOTH_FADE_FRAMES if self.bolt_low_on else 0
     self.bolt_low_share = self.bolt_low_frames / CURVE_SMOOTH_FADE_FRAMES
+    # BoltLeftTurnCorrection: the P/I error in left turns past the NN's limit (see BOLT_LEFT_TURN_CARS), its own 1 s fade
+    self.bolt_left_car = CP.carFingerprint in BOLT_LEFT_TURN_CARS and not CI.use_nnff and \
+                         getattr(CI, "chevrolet_steer_ff", 0) != CHEVROLET_STEER_FF_LINEAR
+    self.bolt_left_on = False
+    self.bolt_left_on = self.read_bolt_left_turn()
+    self.bolt_left_frames = CURVE_SMOOTH_FADE_FRAMES if self.bolt_left_on else 0
+    self.bolt_left_share = self.bolt_left_frames / CURVE_SMOOTH_FADE_FRAMES
     self.turn_exit_hands = 1.0   # 0 while the driver steers, back to 1 over TURN_EXIT_DAMP_HANDS_FRAMES after
     pid_class = FrogPilotWindupPID if self.nnff_frogpilot_parity else PIDController
     self.pid = pid_class(self.torque_params.kp, self.torque_params.ki,
@@ -482,6 +509,10 @@ class LatControlTorque(LatControl):
     """BoltLowSpeedSmooth, read the same way as TurnExitDamp; never read on another car, or with NNFF."""
     return read_switch(self.params, BOLT_LOW_SPEED_PARAM, self.bolt_low_on, self.bolt_low_car)
 
+  def read_bolt_left_turn(self) -> bool:
+    """BoltLeftTurnCorrection, read the same way as BoltLowSpeedSmooth."""
+    return read_switch(self.params, BOLT_LEFT_TURN_PARAM, self.bolt_left_on, self.bolt_left_car)
+
   def read_torque_limit_p_filter(self):
     """LatTorqueLimitPFilter (0.01 s, 0 = off, at most 0.6 s) for the FrogPilot-parity PID; other cars keep their
     PID untouched. Params.get casts in Python (a corrupt value becomes the default); get_int's native std::stoi would
@@ -505,6 +536,7 @@ class LatControlTorque(LatControl):
       self.low_smooth_on = self.read_low_speed_smooth()
       self.turn_exit_on = self.read_turn_exit_damp()
       self.bolt_low_on = self.read_bolt_low_speed()
+      self.bolt_left_on = self.read_bolt_left_turn()
     step = 1 if self.curve_smooth_on else -1
     self.curve_smooth_frames = min(max(self.curve_smooth_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
     self.curve_smooth_share = self.curve_smooth_frames / CURVE_SMOOTH_FADE_FRAMES
@@ -517,6 +549,9 @@ class LatControlTorque(LatControl):
     step = 1 if self.bolt_low_on else -1
     self.bolt_low_frames = min(max(self.bolt_low_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
     self.bolt_low_share = self.bolt_low_frames / CURVE_SMOOTH_FADE_FRAMES
+    step = 1 if self.bolt_left_on else -1
+    self.bolt_left_frames = min(max(self.bolt_left_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
+    self.bolt_left_share = self.bolt_left_frames / CURVE_SMOOTH_FADE_FRAMES
     self.turn_exit_hands = 0.0 if CS.steeringPressed else min(1.0, self.turn_exit_hands + 1.0 / TURN_EXIT_DAMP_HANDS_FRAMES)
     if self.frame % 10 == 0:
       lateralTorqueCustom = self.params.get_int("LateralTorqueCustom")
@@ -700,6 +735,13 @@ class LatControlTorque(LatControl):
                                                               lateral_jerk_setpoint, lateral_accel_deadzone, friction_compensation=self.use_nnff_lite, gravity_adjusted=False)
         torque_from_measurement = self.torque_from_lateral_accel(LatControlInputs(measurement, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params,
                                                                  lateral_jerk_measurement, lateral_accel_deadzone, friction_compensation=self.use_nnff_lite, gravity_adjusted=False)
+        if self.bolt_left_share > 0.0 and min(setpoint, measurement) < BOLT_LEFT_TURN_LIMIT:
+          # without friction (NNFFLite adds it to both torques above), so it comes off before the limit is applied
+          nn_torque = [self.torque_from_lateral_accel(LatControlInputs(a, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params,
+                                                      0.0, 0.0, friction_compensation=False, gravity_adjusted=False)
+                       for a in (BOLT_LEFT_TURN_LIMIT, setpoint, measurement)]
+          torque_from_setpoint += self.bolt_left_share * (bolt_left_turn_torque(setpoint, nn_torque[1], nn_torque[0]) - nn_torque[1])
+          torque_from_measurement += self.bolt_left_share * (bolt_left_turn_torque(measurement, nn_torque[2], nn_torque[0]) - nn_torque[2])
         pid_log.error = float(torque_from_setpoint - torque_from_measurement)
         if self.bolt_low_share > 0.0:
           pid_log.error = float(pid_log.error * (1.0 - self.bolt_low_share * bolt_low_speed_cut(CS.vEgo, setpoint, measurement)))
