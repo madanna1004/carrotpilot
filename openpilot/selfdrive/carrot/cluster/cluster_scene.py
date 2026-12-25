@@ -193,7 +193,16 @@ LANE_HIGHLIGHT_COLOR = (64, 148, 255)
 LANE_HIGHLIGHT_ALPHA = 220
 LANE_HIGHLIGHT_ROUTE_ALPHA = 170
 LIGHT_THEME_WHITE_LANE_MARKING = (208, 216, 224)
+# Asphalt road surface (user, 2026-12-21). The renderer adds grain and patches with its road shader.
+ASPHALT_ROAD_SURFACE = True
+ASPHALT_COLOR_LIGHT = (122, 126, 132)
+ASPHALT_COLOR_DARK = (40, 43, 48)
+ASPHALT_LIGHT_THEME_WHITE_LANE_MARKING = (246, 248, 250)  # white paint must read on grey asphalt
+ASPHALT_DEFAULT_HALF_WIDTH_LANES = 1.5  # no road-edge data: the ego lane and one lane each side
 BSD_LANE_MARKING_MATCH_TOLERANCE = 0.45
+BSD_LANE_FILL_COLOR = (222, 72, 64, 90)
+BSD_LANE_FILL_START_M = -12.0
+BSD_LANE_FILL_END_M = 10.0
 LANE_DASH_LENGTH_M = 5.2
 LANE_DASH_GAP_M = 4.2
 
@@ -3349,6 +3358,46 @@ def vehicle_badge_has_special_info(vehicle: DetectedVehicle) -> bool:
     return vehicle.acceleration_mps2 is not None and abs(vehicle.acceleration_mps2) > VEHICLE_BADGE_ACCEL_MPS2
 
 
+def asphalt_road_surface(
+    state: ClusterUiState,
+    route_mode: bool,
+    lane_width_m: float,
+    road_start_m: float,
+    road_end_m: float,
+    road_steps: int,
+    theme: ClusterTheme,
+) -> MeshStrip:
+    """Asphalt between the road edges (model edge lines when present), else the ego lane plus one lane each side."""
+    if not ASPHALT_ROAD_SURFACE:
+        return MeshStrip((), (), rgba(theme.road))
+    color = rgba(ASPHALT_COLOR_DARK if theme.is_dark else ASPHALT_COLOR_LIGHT)
+    if route_mode and state.left_road_edge_points and state.right_road_edge_points:
+        strip = strip_between_model_lines(
+            state.left_road_edge_points,
+            state.right_road_edge_points,
+            state.left_road_edge_lateral_shift_m,
+            state.right_road_edge_lateral_shift_m,
+            road_start_m,
+            road_end_m,
+            road_steps,
+            color,
+            0.002,
+            longitudinal_scale=longitudinal_render_distance_scale(state),
+            extend_before_model=True,
+        )
+        if strip is not None:
+            return strip
+    half = ASPHALT_DEFAULT_HALF_WIDTH_LANES
+    left, right = -half, half
+    if route_mode:
+        if state.left_road_edge_offset is not None:
+            left = clamp(state.left_road_edge_offset, -2.8, -0.68)
+        if state.right_road_edge_offset is not None:
+            right = clamp(state.right_road_edge_offset, 0.68, 2.8)
+    return strip_between_offsets(left, right, state.steering, lane_width_m, road_start_m, road_end_m, road_steps,
+                                 color, 0.002)
+
+
 def road_edge_strips(
     state: ClusterUiState,
     route_mode: bool,
@@ -3497,7 +3546,7 @@ def lane_marking_color_for_state(
     if any(abs(marking.offset - offset) <= BSD_LANE_MARKING_MATCH_TOLERANCE for offset in bsd_marking_offsets):
         return RED
     if not theme.is_dark and marking.color == WHITE:
-        return LIGHT_THEME_WHITE_LANE_MARKING
+        return ASPHALT_LIGHT_THEME_WHITE_LANE_MARKING if ASPHALT_ROAD_SURFACE else LIGHT_THEME_WHITE_LANE_MARKING
     return marking.color
 
 
@@ -3678,6 +3727,23 @@ def build_cluster_scene(
         )
         if highlight_strip is not None:
             highlight_lanes.append(highlight_strip)
+    # Side sensor (blind spot) occupied lane: a red floor tint beside the ego car (user, 2026-12-19).
+    for occupied, lane_offset in ((state.left_blindspot, -1.0), (state.right_blindspot, 1.0)):
+        if not occupied:
+            continue
+        bsd_strip = lane_floor_strip(
+            state,
+            lane_offset,
+            BSD_LANE_FILL_COLOR,
+            lane_width_m,
+            max(road_start_m, BSD_LANE_FILL_START_M),
+            min(road_end_m, BSD_LANE_FILL_END_M),
+            max(4, road_steps // 4),
+            route_mode,
+            0.005,
+        )
+        if bsd_strip is not None:
+            highlight_lanes.append(bsd_strip)
     profile_scene_add(profile_add, "scene.build.highlight_lanes", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
@@ -3838,7 +3904,7 @@ def build_cluster_scene(
     profile_scene_add(profile_add, "scene.build.vehicles", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
-    road_surface = MeshStrip((), (), rgba(theme.road))
+    road_surface = asphalt_road_surface(state, route_mode, lane_width_m, road_start_m, road_end_m, road_steps, theme)
     profile_scene_add(profile_add, "scene.build.road_surface", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)

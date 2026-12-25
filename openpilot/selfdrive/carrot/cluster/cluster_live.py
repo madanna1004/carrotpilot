@@ -34,6 +34,7 @@ from cluster_rear_park import RearParkReader
 from cluster_phone_media import PhoneMediaReader, PHONE_MEDIA_DEFAULT_PATHS
 from cluster_route_replay import RouteLogParser, finite_float, frame_to_state, safe_get, safe_optional_float
 from cluster_utils import clamp
+import filament_view
 
 
 def find_openpilot_root(start: Path) -> Path | None:
@@ -880,6 +881,7 @@ class OpenpilotLiveSource:
             self.parser._update_driving_model(data)
         elif service == "modelV2":
             self.parser._update_model_v2(data, event_t)
+            filament_view.note_model(data.frameDropPerc, data.modelExecutionTime)
         elif service == "lateralPlan":
             self.parser._update_lateral_plan(data)
         elif service in ("navInstruction", "navInstructionCarrot"):
