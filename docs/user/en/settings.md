@@ -288,11 +288,11 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **266 parameters**. The driver-monitoring exception is search only; the remaining entries appear in these menus (`NNFF` is listed directly under Advanced Steering Tuning › Torque coefficients since 2026-12-18):
+The current `carrot_settings.json` contains **267 parameters**. The driver-monitoring exception is search only; the remaining entries appear in these menus (`NNFF` is listed directly under Advanced Steering Tuning › Torque coefficients since 2026-12-18):
 
 | Category | Count | Pages |
 |---|---:|---|
-| Driving | 162 | Start & Auto Cruise 11, Buttons & Presets 13, Steering 28, Lane Change & Auto Turn 13, Advanced Steering Tuning 20, Speed & Decel 31, Accel & Drive Mode 19, Gap & Lead Car 15, Stop & Resume 12 |
+| Driving | 163 | Start & Auto Cruise 11, Buttons & Presets 13, Steering 29, Lane Change & Auto Turn 13, Advanced Steering Tuning 20, Speed & Decel 31, Accel & Drive Mode 19, Gap & Lead Car 15, Stop & Resume 12 |
 | Vehicle | 25 | Vehicle Specs & Functions 13, Driver Monitor 4, Hyundai·Kia 8 |
 | Display | 19 | Screen Style & Brightness 3, On-screen Info 7, Path & Lane Display 9 |
 | Connected devices | 44 | OBD & ESP32 board 13, External HUD 25, Navigation & Navdy 5, Remote Controller 1 (the OBD & ESP32 page appears on GM cars only) |
@@ -302,7 +302,7 @@ One list covers every car. Settings your car does not use are not removed; they 
 
 ## Driving control
 
-These 162 settings can affect vehicle motion. Change one item at a time.
+These 163 settings can affect vehicle motion. Change one item at a time.
 
 <a id="start-auto"></a>
 ### Start & Auto Cruise — 11 settings
@@ -336,13 +336,13 @@ Volkswagen's separate `SET` button sets current speed and `RES` restores the pre
 With `NavigationSetSpeed` enabled, `WIP-FR` SET engagement uses the greater of current speed and a valid navigation road limit plus 10 km/h (plus 5 for a 30 km/h limit); see [navigation-based initial set speed](buttons-presets.md#button-modes). The toggle defaults off and updates within about 0.1 seconds for the next SET engagement. Missing/stale navigation, stock ACC, and buttons while already engaged retain their existing behavior.
 
 <a id="vehicle-steering"></a>
-### Steering, Lane Change & Auto Turn, Advanced Steering Tuning — 61 settings (including 6 ONNX details)
+### Steering, Lane Change & Auto Turn, Advanced Steering Tuning — 62 settings (including 6 ONNX details)
 
 | Page | Section | Parameters | Purpose |
 |---|---|---|---|
 | Steering | ONNX Lane & BSD | `ShareData`, `OnnxBsdEnabled`, `OnnxLaneThreshold`, `OnnxLaneIntervalMs`, `OnnxBsdThreshold`, `OnnxBsdSmoothingMs`, `OnnxBsdIntervalMs` | Lane-type detection plus separately controlled camera BSD and tuning |
 |  | Steering Feel | `SteerActuatorDelay`, `LatSmoothSec`, `CustomSR`, `SteerRatioRate`, `LateralAccelLimit`, `LatJerkMax` | Timing, smoothing, steering ratio, lateral acceleration and jerk limits |
-|  | Curve & Tight Turn Refinements | `GmCurveHold`, `TraverseCurveSmooth`, `TraverseLowSpeedSmooth`, `TurnExitDamp`, `LatTorqueLimitPFilter` | Holding curves on the stock camera, less wheel swing in fast curves and slow sharp turns, less overshoot at the end of a turn, and the P filter near the torque limit (GM, Traverse) |
+|  | Curve & Tight Turn Refinements | `GmCurveHold`, `TraverseCurveSmooth`, `TraverseLowSpeedSmooth`, `TurnExitDamp`, `BoltLowSpeedSmooth`, `LatTorqueLimitPFilter` | Holding curves on the stock camera, less wheel swing in fast curves and slow sharp turns, less overshoot at the end of a turn, less wobble going straight slowly, and the P filter near the torque limit (GM, Traverse, Bolt) |
 |  | Centering | `PathOffset`, `CameraYawTrimDeg`, `ClampEnable`, `ClampMinDistLane`, `ClampMinDistEdge`, `ClampSteerGain`, `ClampSteerAlert` | Path position, camera yaw trim, and the lane-line and road-edge minimum-distance clamp (lane mode and laneless) |
 |  | Lane Mode | `UseLaneLineSpeed`, `UseLaneLineCurveSpeed`, `AdjustLaneOffset` | Speeds from which lane lines are followed, and the lane offset |
 | Lane Change & Auto Turn | [Lane Change](lane-change.md) | `LaneChangeNeedTorque`, `LaneChangeDelay`, `LaneChangeMinSpeed`, `LaneLineCheck`, `LaneChangeBsd`, `LaneChangeBsmAbort`, `LaneChangeFastCarWarn`, `TraversePassNudge`, `BlinkerLatchedTurn`, `LaneChangeLeverWait` | Lane-change entry, Traverse semi-automatic overtaking and return with OBD connected on navigation-confirmed motorways, urban expressways and motor vehicle-only roads, and fast-car-behind warnings |
@@ -554,6 +554,14 @@ Why: near the torque limit the feed-forward carries about 0.9 and P the last 0.1
   - Malibu replay (same method, a wheel model fitted on the Malibu's own logs: half the Traverse's wheel response to the same torque, the steering motor the same 3.0 Nm after 50 ms; 20 turn exits, 12 entries): at 10/15 and at 20/25 the overshoot was the same on or off, the unwind 0.07 deg later. Next to no effect either way.
   - The two Bolts had only 6 min below 40 km/h (6 fast unwinds, one 12 deg past the target), too little to fit or replay. The Trailblazer has no slow driving logged.
 - Works only on GM cars that steer with the torque controller (with or without NNFF). The Traverse, Malibu, Bolt and Trailblazer do. Cars that steer by PID with NNFF and the custom torque settings off, like the Volt, CT6 ACC and Escalade ESV, do not get it, and carrot web greys it out there. Reading the stored value and switching while driving (fading over 1 s) work as for `TraverseCurveSmooth`. Switched off while driving, the damping fades out over 1 s, but the integral built up differently while it was on stays, so for a while the steering can differ slightly from a drive with it off from the start. Not yet checked in the car.
+
+`BoltLowSpeedSmooth` (Steering › Curve & Tight Turn Refinements, Less Wheel Wobble Going Straight Slowly, default on, 2026-12-26, Bolt No-ACC) is meant to reduce the wheel wobbling left and right when going nearly straight below 30 km/h. A 2019 Bolt EV with a pedal did this on StarPilot: at 19 km/h, with the request hardly changing, the command turned round -0.40 -> +0.31 -> -0.40 within 0.5 s and the wheel went -2 -> -10 -> -3 deg. A wheel 4 deg off got a command of 0.27 there; after StarPilot's low-speed correction was cut to 0.17 the wobble did not come back in 517 s below 30 km/h (12/24).
+- With NNFF off this branch also answers the same 4 deg with 0.24-0.27 near straight ahead: at low speed the error is computed about 8 times as large, and the Bolt torque model is 3-4 times as steep near straight ahead. In a turn the same 4 deg gets 0.10 or less, so cutting the low-speed factor itself would weaken turns, which have nothing to do with the wobble.
+- On: the P and I correction is cut by 40% (0.14-0.16 for 4 deg), only while the request is near straight ahead (within about 6 deg of wheel) and the wheel is within about 11 deg of centre. It fades out over about 6-11 deg of request and 11-20 deg of wheel. All of it below 31 km/h, fading out over 31-40 km/h, none from 40.
+- Off: the current computation exactly. On or off, the correction is the same in a turn, with the wheel still more than 20 deg out at the end of one, and at 40 km/h and above. The feedforward and the friction compensation do not change, and the correction is never raised or turned round.
+- Log replay (4 drives of a 2019 Bolt EV on StarPilot, 475 s hands-off below 30 km/h, the logged wheel and request fed to the repo controller): near straight ahead the fast movement of the command fell by 33% (0.061 -> 0.041), the command changed direction 88 times instead of 115, and swings there and back within 1 s fell from 35 to 17. In turns it moved about the same (+1%). The wheel moves as logged, so this replay cannot show whether the wheel itself wobbles less.
+- In return the wheel may come back to straight a little more slowly. If the car leans or drifts in the lane, turn it off.
+- Read only when a Bolt No-ACC (`CHEVROLET_BOLT_CC`) drives without NNFF, and not used with `ChevroletSteerFF` 1-3 either. Reading the stored value and switching while driving (fading over 1 s) work as for `TraverseCurveSmooth`; switched off while driving, the integral built up differently while it was on stays. Not yet checked in the car.
 
 #### Steering recovery after driver intervention
 

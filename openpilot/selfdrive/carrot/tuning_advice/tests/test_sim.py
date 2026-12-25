@@ -108,6 +108,15 @@ def test_the_replay_controller_follows_the_drives_turn_exit_switch(monkeypatch, 
   assert lc.read_turn_exit_damp() is on
 
 
+@pytest.mark.parametrize("stored, on", [(b"1", True), (b"0", False), (None, False)])
+def test_the_replay_controller_follows_the_drives_bolt_low_speed_switch(monkeypatch, stored, on):
+  from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+  monkeypatch.setattr(S.StandInParams, "values", {} if stored is None else {"BoltLowSpeedSmooth": stored})
+  lc = object.__new__(LatControlTorque)
+  lc.bolt_low_car, lc.bolt_low_on, lc.params = True, False, S.StandInParams()
+  assert lc.read_bolt_low_speed() is on
+
+
 @pytest.mark.parametrize("fingerprint, marked, own, suggest", [
   ("CHEVROLET_MALIBU_ASCM", False, (10, 15), False),   # a drive from before 2026-12-21: replayed with the steps it ran with
   ("CHEVROLET_MALIBU_ASCM", True, (20, 25), True),

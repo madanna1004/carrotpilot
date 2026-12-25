@@ -66,10 +66,12 @@ SETTING_DEFAULTS = {   # carrot_settings.json defaults
   # never suggested; wheel-rate damping out of slow turns (GM cars). On by default, but a drive whose params lack it is
   # from before 2026-12-21 and ran without it, as the replay reads a missing value
   "TurnExitDamp": 0,
+  "BoltLowSpeedSmooth": 0,   # never suggested; the same, from before 2026-12-26 (the Bolt No-ACC near straight ahead)
 }
 # settings that change the replay only on these cars: a change of one of them mid-drive on another car is not a reason
 # to cut the analysed part
-CAR_ONLY_SETTINGS = {"TraverseCurveSmooth": ("CHEVROLET_TRAVERSE",), "TraverseLowSpeedSmooth": ("CHEVROLET_TRAVERSE",)}
+CAR_ONLY_SETTINGS = {"TraverseCurveSmooth": ("CHEVROLET_TRAVERSE",), "TraverseLowSpeedSmooth": ("CHEVROLET_TRAVERSE",),
+                     "BoltLowSpeedSmooth": ("CHEVROLET_BOLT_CC",)}
 # the same for a whole brand, by fingerprint prefix (every GM fingerprint starts with one of these; the controls test
 # checks it against opendbc's GM car list)
 GM_FINGERPRINT_PREFIXES = ("CHEVROLET_", "GMC_", "BUICK_", "CADILLAC_", "HOLDEN_")

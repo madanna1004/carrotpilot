@@ -8,7 +8,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 
-from opendbc.car.interfaces import LatControlInputs
+from opendbc.car.interfaces import CHEVROLET_STEER_FF_LINEAR, LatControlInputs
 from opendbc.car.vehicle_model import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.common.pid import PIDController
@@ -151,6 +151,37 @@ TURN_EXIT_DAMP_TURN_IN = 2.0   # deg: none toward centre once the wheel is this 
 TURN_EXIT_DAMP_HANDS_FRAMES = 30  # updates (0.3 s) back after the driver lets go of the wheel (gone at once on a grab)
 # m/s: all of it below, none from 40 km/h (as CarState's float32 vEgo holds it), linear in between
 TURN_EXIT_DAMP_BP = [30. / 3.6, float(np.float32(40. / 3.6))]
+
+# Bolt No-ACC (CHEVROLET_BOLT_CC) near straight ahead below 30 km/h, without NNFF (2026-12-26, user request). The same car
+# (2019 Bolt EV, comma pedal) on StarPilot wobbled there: at 19 km/h, with the request steady at 0.03 m/s^2, the command
+# went -0.40, +0.31, -0.40 within 0.5 s and the wheel -2, -10, -3 deg. For a wheel 4 deg off straight ahead at 19 km/h
+# that controller asked for 0.27; after its low-speed gain was cut (0.17) no such swing came back in 517 s below
+# 30 km/h (12/24). This controller, on comma's NN for the Bolt, asks for 0.25-0.27 as well: LOW_SPEED_Y makes the error 8
+# times as large there and the NN is 3-4 times as steep below 1 m/s^2 of input as above. In a turn the same 4 deg gets
+# 0.10 or less (0.07 to the right; to the left the NN is flat past -4 m/s^2 of input, so nothing from about 45 deg of
+# wheel), so cutting the low-speed factor itself would weaken the turns for nothing. BoltLowSpeedSmooth (carrot web,
+# default on) instead takes BOLT_LOW_SPEED_CUT off the P/I error (P 0.24-0.26 -> 0.14-0.16) while both are near straight
+# ahead: the request up to about 6 deg of wheel (nothing from about 11, where the correction is already down to what a
+# turn gets) and the wheel itself up to about 11 deg (nothing from about 20, so a wheel still far out at the end of a
+# turn comes back with all of it). The feed-forward and its friction stay. NNFF (0.21 for the same 4 deg) and the
+# linear torque of ChevroletSteerFF 3 (0.24, in turns too) are left alone. Computed and replayed only: nobody has
+# driven this Bolt on this controller yet.
+BOLT_LOW_SPEED_PARAM = "BoltLowSpeedSmooth"
+BOLT_LOW_SPEED_CARS = (str(GM_CAR.CHEVROLET_BOLT_CC),)
+BOLT_LOW_SPEED_CUT = 0.4
+BOLT_LOW_SPEED_BP = [8.5, 11.0]           # m/s (31 / 40 km/h): all of it below, none above, linear in between
+BOLT_LOW_SPEED_SETPOINT_BP = [0.5, 1.0]   # m/s^2 of |setpoint| (low-speed factor included): the same
+BOLT_LOW_SPEED_MEASURED_BP = [1.0, 2.0]   # m/s^2 of |measurement| (low-speed factor included): the same
+
+
+def bolt_low_speed_cut(v_ego: float, setpoint: float, measurement: float) -> float:
+  """Share of the P/I error BoltLowSpeedSmooth takes off: BOLT_LOW_SPEED_CUT when slow with the request and the wheel
+  near straight ahead, else 0."""
+  if not (math.isfinite(v_ego) and math.isfinite(setpoint) and math.isfinite(measurement)):
+    return 0.0
+  return BOLT_LOW_SPEED_CUT * float(np.interp(v_ego, BOLT_LOW_SPEED_BP, [1.0, 0.0])) * \
+         float(np.interp(abs(setpoint), BOLT_LOW_SPEED_SETPOINT_BP, [1.0, 0.0])) * \
+         float(np.interp(abs(measurement), BOLT_LOW_SPEED_MEASURED_BP, [1.0, 0.0]))
 
 
 def turn_exit_damp(v_ego: float, angle: float, rate: float, angle_des: float, angle_offset: float) -> float:
@@ -331,6 +362,13 @@ class LatControlTorque(LatControl):
     self.turn_exit_on = self.read_turn_exit_damp()
     self.turn_exit_frames = CURVE_SMOOTH_FADE_FRAMES if self.turn_exit_on else 0
     self.turn_exit_share = self.turn_exit_frames / CURVE_SMOOTH_FADE_FRAMES
+    # BoltLowSpeedSmooth: a smaller P/I error near straight ahead below 30 km/h (see BOLT_LOW_SPEED_CARS), its own 1 s fade
+    self.bolt_low_car = CP.carFingerprint in BOLT_LOW_SPEED_CARS and not CI.use_nnff and \
+                        getattr(CI, "chevrolet_steer_ff", 0) != CHEVROLET_STEER_FF_LINEAR
+    self.bolt_low_on = False
+    self.bolt_low_on = self.read_bolt_low_speed()
+    self.bolt_low_frames = CURVE_SMOOTH_FADE_FRAMES if self.bolt_low_on else 0
+    self.bolt_low_share = self.bolt_low_frames / CURVE_SMOOTH_FADE_FRAMES
     self.turn_exit_hands = 1.0   # 0 while the driver steers, back to 1 over TURN_EXIT_DAMP_HANDS_FRAMES after
     pid_class = FrogPilotWindupPID if self.nnff_frogpilot_parity else PIDController
     self.pid = pid_class(self.torque_params.kp, self.torque_params.ki,
@@ -440,6 +478,10 @@ class LatControlTorque(LatControl):
     on, at every start before the controls start); never read on other brands."""
     return read_switch(self.params, TURN_EXIT_DAMP_PARAM, self.turn_exit_on, self.turn_exit_car)
 
+  def read_bolt_low_speed(self) -> bool:
+    """BoltLowSpeedSmooth, read the same way as TurnExitDamp; never read on another car, or with NNFF."""
+    return read_switch(self.params, BOLT_LOW_SPEED_PARAM, self.bolt_low_on, self.bolt_low_car)
+
   def read_torque_limit_p_filter(self):
     """LatTorqueLimitPFilter (0.01 s, 0 = off, at most 0.6 s) for the FrogPilot-parity PID; other cars keep their
     PID untouched. Params.get casts in Python (a corrupt value becomes the default); get_int's native std::stoi would
@@ -462,6 +504,7 @@ class LatControlTorque(LatControl):
       self.curve_smooth_on = self.read_curve_smooth()
       self.low_smooth_on = self.read_low_speed_smooth()
       self.turn_exit_on = self.read_turn_exit_damp()
+      self.bolt_low_on = self.read_bolt_low_speed()
     step = 1 if self.curve_smooth_on else -1
     self.curve_smooth_frames = min(max(self.curve_smooth_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
     self.curve_smooth_share = self.curve_smooth_frames / CURVE_SMOOTH_FADE_FRAMES
@@ -471,6 +514,9 @@ class LatControlTorque(LatControl):
     step = 1 if self.turn_exit_on else -1
     self.turn_exit_frames = min(max(self.turn_exit_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
     self.turn_exit_share = self.turn_exit_frames / CURVE_SMOOTH_FADE_FRAMES
+    step = 1 if self.bolt_low_on else -1
+    self.bolt_low_frames = min(max(self.bolt_low_frames + step, 0), CURVE_SMOOTH_FADE_FRAMES)
+    self.bolt_low_share = self.bolt_low_frames / CURVE_SMOOTH_FADE_FRAMES
     self.turn_exit_hands = 0.0 if CS.steeringPressed else min(1.0, self.turn_exit_hands + 1.0 / TURN_EXIT_DAMP_HANDS_FRAMES)
     if self.frame % 10 == 0:
       lateralTorqueCustom = self.params.get_int("LateralTorqueCustom")
@@ -655,6 +701,8 @@ class LatControlTorque(LatControl):
         torque_from_measurement = self.torque_from_lateral_accel(LatControlInputs(measurement, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params,
                                                                  lateral_jerk_measurement, lateral_accel_deadzone, friction_compensation=self.use_nnff_lite, gravity_adjusted=False)
         pid_log.error = float(torque_from_setpoint - torque_from_measurement)
+        if self.bolt_low_share > 0.0:
+          pid_log.error = float(pid_log.error * (1.0 - self.bolt_low_share * bolt_low_speed_cut(CS.vEgo, setpoint, measurement)))
         error = desired_lateral_accel - actual_lateral_accel
         if self.use_nnff_lite:
           friction_input = self.lat_accel_friction_factor * error + self.lat_jerk_friction_factor * lookahead_lateral_jerk
