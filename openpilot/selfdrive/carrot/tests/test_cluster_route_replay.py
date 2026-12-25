@@ -67,13 +67,15 @@ def radar_lead(track_id, d_rel=25.0, y_rel=2.0):
   )
 
 
-def test_blindspot_flags_do_not_create_virtual_corner_vehicles():
+def test_blindspot_flags_alone_show_a_car_in_that_lane():
+  # This car's side sensors only say that something is there: it is drawn beside the car (user, 2026-12-19).
   detections = car_state_corner_detections(SimpleNamespace(
     leftBlindspot=True,
     rightBlindspot=True,
   ))
 
-  assert detections == ()
+  assert [(d.label, d.longitudinal_m, d.lateral_m) for d in detections] == [("LR", -3.0, -3.4), ("RR", -3.0, 3.4)]
+  assert car_state_corner_detections(SimpleNamespace(leftBlindspot=False, rightBlindspot=False)) == ()
 
 
 def test_blindspot_rear_distance_still_creates_measured_corner_vehicle():

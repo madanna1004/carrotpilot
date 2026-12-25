@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import pyray as rl
 
+from openpilot.common import comma_screen
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.selfdrive.carrot.deceleration_source import navigation_status_presentation
@@ -91,6 +92,7 @@ from cluster_layout2_draw import Layout2DrawMixin, release_cluster_glyphs
 from cluster_layout3_draw import Layout3DrawMixin
 from cluster_reverse_draw import ReverseDrawMixin
 from cluster_screens_draw import ScreensDrawMixin
+from cluster_parked import ParkedScreenMixin
 from cluster_models import (
     ClusterAlert,
     ClusterUiState,
@@ -123,6 +125,7 @@ from cluster_scene import (
 )
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_utils import blink_visible, clamp
+from cluster_navi import camera_ring_level, speed_camera_ahead
 import filament_view
 
 
@@ -158,6 +161,16 @@ NAVI_LIVE_PANEL_RIGHT = DESIGN_WIDTH - 4
 NAVI_LIVE_PANEL_W = 845  # user 2026-12-19: match TMAP map stream 16:9 (960x540) without crop (was 792)
 YEPPEUNI_SCENE_SCALE = 0.9  # user 2026-12-19: 3D road at 90 % in the 이쁘니 split
 YEPPEUNI_SCENE_SHIFT_X = 60.0  # design px to the right
+YEPPEUNI_SET_LABEL_SCALE = 0.8  # user 2026-12-22: the word 설정 at 80 % of the 70 px line
+YEPPEUNI_SET_SPEED_SCALE = 0.8  # user 2026-12-22: then the set speed number at 80 % too
+# Speed camera sign (user 2026-12-22): StarPilot's square camera sign, 1 cm right of the speed number.
+YEPPEUNI_CAMERA_GAP_PX = 84.0  # 1 cm on the 9.2-inch TURZX: 1920 px over about 227 mm, 1:1 with the design width
+YEPPEUNI_CAMERA_SIGN_HALF = 46.0  # half the square's side (about 1.1 cm square)
+CAMERA_SIGN_BLACK = (20, 20, 20)
+CAMERA_SIGN_SHADOW = (0, 0, 0, 170)
+CAMERA_RING_NORMAL = (225, 30, 35)
+CAMERA_RING_WARN = (255, 170, 0)
+CAMERA_RING_OVER_ALPHAS = (255, 235, 205, 170, 140, 170, 205, 235)  # StarPilot's red pulse, 16 steps a second
 NAVI_LIVE_PANEL_X = NAVI_LIVE_PANEL_RIGHT - NAVI_LIVE_PANEL_W
 TRIP_REPORT_PANEL_X = NAVI_LIVE_PANEL_X
 TRIP_REPORT_PANEL_Y = 1.0
@@ -1100,6 +1113,7 @@ AMBIENT_CLOCK_Y = 62.5
 AMBIENT_CLOCK_SIZE = 50.0
 
 AMBIENT_BSM_W = 210.0
+SPLIT_BSM_W = 120.0  # the same share of the narrower driving view beside the map
 
 AMBIENT_BSM_DARK_COLOR = (204, 88, 0)
 
@@ -1208,7 +1222,7 @@ def format_duration_ms(value: int | None) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
-class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, Layout2DrawMixin):
+class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, Layout2DrawMixin, ParkedScreenMixin):
     # Class defaults also keep lightweight object.__new__ render probes on the
     # original Korean/metric presentation without running the GPU-heavy init.
     language = CLUSTER_LANGUAGE_KO
@@ -1568,7 +1582,8 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         if flags:
             rl.set_config_flags(flags)
         profile_stage = self._profile_start()
-        rl.init_window(self.width, self.height, self.title)
+        with comma_screen.keep_panel():  # opening a window lights the comma's own screen
+            rl.init_window(self.width, self.height, self.title)
         # Own the context before font/model setup can fail or be interrupted.
         self._window_open = rl.is_window_ready()
         if not self._window_open:
@@ -1605,7 +1620,8 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         finally:
             if self._window_open:
                 try:
-                    rl.close_window()
+                    with comma_screen.keep_panel():
+                        rl.close_window()
                 finally:
                     self._window_open = False
 
@@ -1887,15 +1903,20 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         """Screen mode 0 with phone navigation (TMAP over Wi-Fi) shows the navi panel + 3D split, parked or driving.
 
         Local change (user, 2026-12-19): the ambient dashboard stays for mode 0 without navigation.
+        Local change (user, 2026-12-23): once a drive has had navigation, a lost phone link keeps the driving view
+        until the drive ends, and the panel says it is reconnecting.
         """
         if getattr(self, "screen_mode", CLUSTER_SCREEN_MODE_DEFAULT) != CLUSTER_SCREEN_MODE_DEFAULT:
             return False
         dashboard = getattr(state, "navi_dashboard", None)
-        return bool(
+        wanted = bool(
             getattr(state, "external_nav_active", False)
             or (dashboard is not None and dashboard.connected)
             or self._navi_live_panel_visible(getattr(state, "navi_live", None))
         )
+        onroad = bool(getattr(state, "onroad", False))
+        self._navi_this_drive = onroad and (wanted or getattr(self, "_navi_this_drive", False))
+        return wanted or self._navi_this_drive
 
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
@@ -1931,6 +1952,7 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         self._profile_add("render.alert", profile_stage)
 
     def _close_ambient_resources(self) -> None:
+        self._close_parked_resources(rl)
         self._close_layout2_resources()
         self._close_layout3_resources()
         for name in ("_phone_media_art_texture", "_ambient_reference_texture",
@@ -4755,6 +4777,12 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
                 self._draw_status_footer(state)
                 return
 
+            # Local (user, 2026-12-23): the blind spot was drawn only on the plain dashboard.
+            if screen_mode == CLUSTER_SCREEN_MODE_FULLSCREEN_3D:
+                self._draw_ambient_bsm_edges(state)
+            else:
+                self._draw_ambient_bsm_edges(state, self._driving_hud_offset_design_x(screen_mode),
+                                             CAMERA_BACKGROUND_W, SPLIT_BSM_W)
             self._draw_driving_hud_content(
                 state,
                 screen_mode,
@@ -4894,6 +4922,54 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         """
         return screen_mode == CLUSTER_SCREEN_MODE_DEFAULT and self._navi_split_wanted(state)
 
+    def _draw_yeppeuni_camera_sign(self, state: ClusterUiState, speed_text: str, speed_x: float, speed_y: float,
+                                   speed_size: float) -> None:
+        """The phone app's speed camera or running section as StarPilot's square sign, 1 cm right of the speed.
+
+        It stands 1 cm right of a two-digit speed and keeps that place below 100 km/h; a three-digit speed pushes it
+        right so the gap stays 1 cm."""
+        dashboard = getattr(state, "navi_dashboard", None)
+        navi = getattr(state, "navi_live", None)
+        if navi is None or dashboard is None or not dashboard.connected:
+            return
+        camera = speed_camera_ahead(navi.speed)
+        if camera is None:
+            return
+        limit, distance, section = camera
+        half = YEPPEUNI_CAMERA_SIGN_HALF
+        ring_w, corner = half * 15.0 / 80.0, half * 30.0 / 80.0  # StarPilot's sign proportions (80 / 15 / 30)
+        speed_w = max(self._measure_text("88", speed_size)[0], self._measure_text(speed_text, speed_size)[0])
+        cx = speed_x + speed_w + YEPPEUNI_CAMERA_GAP_PX + half
+        cy = speed_y
+        level = camera_ring_level(max(0.0, float(state.speed_kph)), float(limit))
+        if level == "over":
+            ring = (*CAMERA_RING_NORMAL, CAMERA_RING_OVER_ALPHAS[int(time.monotonic() * 16) % len(CAMERA_RING_OVER_ALPHAS)])
+        else:
+            ring = CAMERA_RING_WARN if level == "warn" else CAMERA_RING_NORMAL
+
+        def square(x: float, y: float, h: float, color, radius: float) -> None:
+            rect = rl.Rectangle(float(x - h), float(y - h), float(h * 2), float(h * 2))
+            rl.draw_rectangle_rounded(rect, max(radius, 0.0) / h, 16, rl_color(color))
+
+        square(cx + 2.0, cy + 3.0, half + 1.0, CAMERA_SIGN_SHADOW, corner)
+        square(cx, cy, half, ring, corner)
+        square(cx, cy, half - ring_w, WHITE, corner - ring_w)
+        text = str(limit)
+        self._draw_text(text, cx, cy, 50.0 if len(text) < 3 else 38.0, CAMERA_SIGN_BLACK, anchor="center")
+        label = f"{distance / 1000.0:.1f}km" if distance >= 1000 else f"{distance}m"
+        label_size = 28.0
+        label_w = self._measure_text(label, label_size)[0]
+        bar_w = 5.0
+        glyph_w = bar_w * 3 + 8.0 if section else 0.0  # a section shows StarPilot's two bars before the distance
+        left = cx - (label_w + glyph_w) * 0.5
+        label_y = cy + half + 8.0 + label_size * 0.5
+        theme = self._current_theme()
+        if section:
+            bar_h = label_size * 0.62
+            for bx in (left, left + bar_w * 2):
+                rl.draw_rectangle_rec(rl.Rectangle(float(bx), float(label_y - bar_h * 0.5), bar_w, float(bar_h)), rl_color(theme.text))
+        self._draw_text(label, left + glyph_w, label_y, label_size, theme.text)
+
     def _draw_yeppeuni_widgets(self, state: ClusterUiState) -> None:
         theme = self._current_theme()
         engaged = state.cruise_display_state == "engaged"
@@ -4909,21 +4985,26 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         self._draw_text(status_text, x0 + 26.0, 40.0, 28.0, status_color if engaged else theme.muted)
         # Big speed.
         speed = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
-        self._draw_text(f"{max(0.0, speed):.0f}", x0 - 4.0, 136.0, 118.0, theme.text)
+        speed_text = f"{max(0.0, speed):.0f}"
+        self._draw_text(speed_text, x0 - 4.0, 136.0, 118.0, theme.text)
         self._draw_text("km/h", x0, 226.0, 28.0, theme.muted)
-        # Speed limit sign.
-        if state.speed_limit_kph:
-            cx, cy, radius = x0 + 158.0, 226.0, 36.0
-            rl.draw_circle(int(cx), int(cy), radius, rl_color(RED))
-            rl.draw_circle(int(cx), int(cy), radius - 7.0, rl_color(WHITE))
-            self._draw_text(str(int(state.speed_limit_kph)), cx, cy, 30.0, (20, 20, 20), anchor="center")
+        # The round road speed limit sign under the speed was removed (user, 2026-12-22): only the square camera sign.
+        self._draw_yeppeuni_camera_sign(state, speed_text, x0 - 4.0, 136.0, 118.0)
         # Cruise set speed and follow gap bars.
         cruise = state.cruise_kph if state.cruise_kph else None
-        cruise_text = f"설정 {cruise}" if cruise is not None else "설정 --"
+        cruise_value = str(cruise) if cruise is not None else "--"
         # 설정 text 2.5x larger (user, 2026-12-19); the gear letters were removed.
+        # The word 설정 and the number at 80 % (user, 2026-12-22), both standing on the 70 px line's bottom
+        # so the gap bars below keep their place; the number in the same font as before.
         cruise_size, cruise_y = 70.0, 314.0
+        bottom = cruise_y + cruise_size * 0.5
+        label, label_size = "설정 ", cruise_size * YEPPEUNI_SET_LABEL_SCALE
+        value_size = cruise_size * YEPPEUNI_SET_SPEED_SCALE
         cruise_color = GREEN if engaged else theme.muted
-        self._draw_text(cruise_text, x0, cruise_y, cruise_size, cruise_color)
+        label_font = self._font_for_text(label)
+        self._draw_text(label, x0, bottom - label_size * 0.5, label_size, cruise_color, font_override=label_font)
+        label_w = self._measure_text(label, label_size, None, label_font)[0]
+        self._draw_text(cruise_value, x0 + label_w, bottom - value_size * 0.5, value_size, cruise_color, font_override=label_font)
         # Follow gap as four bars under the 설정 text, clear of the 3D road edge.
         gap = 0 if state.cruise_gap is None else max(0, min(4, int(state.cruise_gap)))
         for index in range(4):
@@ -5055,6 +5136,7 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
             getattr(state, "external_nav_active", False)
             or dashboard_connected
             or self._navi_live_panel_visible(getattr(state, "navi_live", None))
+            or getattr(self, "_navi_this_drive", False)  # local (2026-12-23): see _navi_split_wanted
         )
         return (
             CLUSTER_SCREEN_MODE_DEFAULT
@@ -6163,14 +6245,9 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
 
         dashboard = state.navi_dashboard
         if dashboard is not None and not dashboard.connected:
-            self._draw_system_stats_panel(
-                state,
-                panel_x=x,
-                panel_y=y,
-                panel_w=w,
-                panel_h=h,
-                status_text="NAVI DISCONNECTED",
-            )
+            # Local (2026-12-23): one line in the user's language instead of the CPU and memory table.
+            self._rounded_rect(x, y, w, h, 8.0, NAVI_MAP_BACKGROUND, theme.faint, 2.0)
+            self._draw_text(self._text("navi_reconnecting"), x + w * 0.5, y + h * 0.5, 28.0, AMBER, anchor="center")
             return
         if dashboard is not None and dashboard.map_stream_stalled:
             self._rounded_rect(x, y, w, h, 8.0, NAVI_MAP_BACKGROUND, theme.faint, 2.0)
@@ -6339,6 +6416,9 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
                 )
             return
 
+        if not self._navi_live_panel_visible(navi) and (navi is None or navi.vehicle is None):
+            # Local (2026-12-23): connected, but the app has sent nothing to draw; the panel used to be just empty.
+            self._draw_text(self._text("navi_no_data"), x + w * 0.5, y + h * 0.5, 28.0, theme.muted, anchor="center")
         if navi is None:
             return
 
@@ -9256,6 +9336,8 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
                     return
             except Exception as exc:
                 self._append_ambient_diag("ambient reference image failed", exc)
+            if self._draw_parked_screen(rl, state):
+                return
             self._draw_ambient_step("background", self._draw_ambient_background)
             self._draw_ambient_step("power_meter", lambda: self._draw_ambient_power_meter(state))
             self._draw_ambient_step("speed", lambda: self._draw_ambient_speed(state))
@@ -9339,7 +9421,8 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         finally:
             rl.rl_pop_matrix()
 
-    def _draw_ambient_bsm_edges(self, state: ClusterUiState) -> None:
+    def _draw_ambient_bsm_edges(self, state: ClusterUiState, view_x: float = 0.0, view_w: float = DESIGN_WIDTH,
+                                edge_w: float = AMBIENT_BSM_W) -> None:
         left_active, right_active = ambient_bsm_edges(state.left_blindspot, state.right_blindspot)
         if self._current_theme().is_dark:
             color = AMBIENT_BSM_DARK_COLOR
@@ -9360,11 +9443,11 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         )
         if self._ambient_bsm_left_opacity > 0.0:
             self._draw_ambient_bsm_edge(
-                "left", self._ambient_bsm_left_opacity, color, edge_alpha, core_alpha
+                "left", self._ambient_bsm_left_opacity, color, edge_alpha, core_alpha, view_x, view_w, edge_w
             )
         if self._ambient_bsm_right_opacity > 0.0:
             self._draw_ambient_bsm_edge(
-                "right", self._ambient_bsm_right_opacity, color, edge_alpha, core_alpha
+                "right", self._ambient_bsm_right_opacity, color, edge_alpha, core_alpha, view_x, view_w, edge_w
             )
 
     def _draw_ambient_bsm_edge(
@@ -9374,9 +9457,12 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
         color: tuple[int, int, int],
         edge_alpha: float,
         core_alpha: float,
+        view_x: float = 0.0,
+        view_w: float = DESIGN_WIDTH,
+        edge_w: float = AMBIENT_BSM_W,
     ) -> None:
-        steps = max(1, int(round(AMBIENT_BSM_W / 3.0)))
-        step_w = AMBIENT_BSM_W / float(steps)
+        steps = max(1, int(round(edge_w / 3.0)))
+        step_w = edge_w / float(steps)
         for index in range(steps):
             t0 = index / float(steps)
             t1 = (index + 1) / float(steps)
@@ -9388,7 +9474,7 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, Layout3DrawMixin, La
             alpha *= opacity
             if alpha <= 0.0:
                 continue
-            x = index * step_w if side == "left" else DESIGN_WIDTH - (index + 1) * step_w
+            x = view_x + (index * step_w if side == "left" else view_w - (index + 1) * step_w)
             rl.draw_rectangle(
                 int(round(x)),
                 0,

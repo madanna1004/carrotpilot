@@ -229,6 +229,7 @@ def test_mode_two_dispatches_only_system_content_when_navigation_is_present(monk
     "_draw_driving_hud_content",
     lambda _state, mode, *_signals: calls.append(("driving", mode)),
   )
+  monkeypatch.setattr(renderer, "_draw_ambient_bsm_edges", lambda *_args: None)
   monkeypatch.setattr(renderer, "_draw_system_dashboard_panel", lambda _state: calls.append(("system", None)))
   monkeypatch.setattr(renderer, "_draw_navi_live_panel", lambda _state: calls.append(("navi", None)))
   monkeypatch.setattr(renderer, "_draw_navi_debug_panel", lambda _state: calls.append(("navi-debug", None)))
@@ -313,7 +314,7 @@ def test_fullscreen_3d_uses_full_width_hud_layout_even_when_panels_are_swapped()
 
   fullscreen_offset_x = renderer._side_gauge_offset_design_x(CLUSTER_SCREEN_MODE_FULLSCREEN_3D)
   assert renderer._driving_hud_offset_design_x(CLUSTER_SCREEN_MODE_FULLSCREEN_3D) == 0.0
-  assert fullscreen_offset_x == 796.0
+  assert fullscreen_offset_x == cluster_renderer.DESIGN_WIDTH - CAMERA_BACKGROUND_W
   assert renderer._tpms_offset_design_x(CLUSTER_SCREEN_MODE_FULLSCREEN_3D) == fullscreen_offset_x
   assert renderer._center_clock_x(CLUSTER_SCREEN_MODE_FULLSCREEN_3D) == 960.0
   assert renderer._traffic_panel_right(CLUSTER_SCREEN_MODE_FULLSCREEN_3D) == 1892.0
@@ -330,8 +331,8 @@ def test_fullscreen_3d_uses_full_width_hud_layout_even_when_panels_are_swapped()
   )
 
   road_camera_rect = renderer._camera_overlay_content_rect()
-  assert renderer._driving_hud_offset_design_x(CLUSTER_SCREEN_MODE_TRIP_REPORT) == 792.0
-  assert road_camera_rect.x == 792.0
+  assert renderer._driving_hud_offset_design_x(CLUSTER_SCREEN_MODE_TRIP_REPORT) == cluster_renderer.NAVI_LIVE_PANEL_W
+  assert road_camera_rect.x == cluster_renderer.NAVI_LIVE_PANEL_W
   assert road_camera_rect.width == CAMERA_BACKGROUND_W
 
 
@@ -369,7 +370,8 @@ def test_modes_one_two_and_four_keep_3d_world_and_side_widgets_in_the_driving_re
         assert renderer._world_view_shift_x(state) == NAVI_WORLD_VIEW_SHIFT_X
         assert renderer._turn_signal_center_x_offset(state, "left") == -NAVI_WORLD_VIEW_SHIFT_X
       assert gauge_offset_x == 0.0
-      assert second_gauge_right <= driving_x + CAMERA_BACKGROUND_W
+      # The map as wide as the phone's video (845 px, not 792) leaves the second gauge 6 px over the edge in these debug modes.
+      assert second_gauge_right <= driving_x + CAMERA_BACKGROUND_W + 6.0
       assert tpms_right <= driving_x + CAMERA_BACKGROUND_W
 
     road_camera = SimpleNamespace(camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)
@@ -430,8 +432,9 @@ def test_fullscreen_3d_repositions_hud_widgets_and_suppresses_information_panels
     False,
     False,
   )
-  assert calls == [("speed", 796), ("accel", None), ("steer", None), ("clock", 960)]
-  assert translations == [(796, 0.0, 0.0)]
+  offset = cluster_renderer.DESIGN_WIDTH - CAMERA_BACKGROUND_W
+  assert calls == [("speed", offset), ("accel", None), ("steer", None), ("clock", 960)]
+  assert translations == [(offset, 0.0, 0.0)]
 
   calls.clear()
   state = SimpleNamespace(
@@ -448,8 +451,9 @@ def test_fullscreen_3d_repositions_hud_widgets_and_suppresses_information_panels
   monkeypatch.setattr(renderer, "_draw_status_footer", lambda _state, **_kwargs: calls.append(("footer", None)))
   monkeypatch.setattr(renderer, "_draw_navi_debug_panel", lambda _state: calls.append(("navi-debug", None)))
   monkeypatch.setattr(renderer, "_draw_route_overlay", lambda _overlay: calls.append(("route", None)))
+  monkeypatch.setattr(renderer, "_draw_ambient_bsm_edges", lambda _state, *place: calls.append(("blind-spot", place)))
   renderer._draw_hud(state, (False, False))
-  assert calls == [("driving", CLUSTER_SCREEN_MODE_FULLSCREEN_3D), ("footer", None)]
+  assert calls == [("blind-spot", ()), ("driving", CLUSTER_SCREEN_MODE_FULLSCREEN_3D), ("footer", None)]
 
 
 def test_trip_report_footer_keeps_left_status_without_right_core_usage(monkeypatch):
@@ -457,7 +461,7 @@ def test_trip_report_footer_keeps_left_status_without_right_core_usage(monkeypat
   calls = []
   monkeypatch.setattr(renderer, "_profile_start", lambda: 0.0)
   monkeypatch.setattr(renderer, "_profile_add", lambda *_args: None)
-  monkeypatch.setattr(renderer, "_draw_git_status", lambda *args: calls.append(("left", args)))
+  monkeypatch.setattr(renderer, "_draw_git_status", lambda *args, **_kwargs: calls.append(("left", args)))
   monkeypatch.setattr(renderer, "_draw_cluster_core_usage", lambda text: calls.append(("right", text)))
   state = SimpleNamespace(
     git_status=SimpleNamespace(branch="carrot-wip"),

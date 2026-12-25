@@ -295,7 +295,7 @@ def test_trip_report_cache_draws_one_texture_instead_of_panel_contents(monkeypat
   renderer = object.__new__(ClusterUiRenderer)
   renderer.panel_layout = cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
   renderer.screen_mode = cluster_renderer.CLUSTER_SCREEN_MODE_TRIP_REPORT
-  texture = SimpleNamespace(width=792, height=478)
+  texture = SimpleNamespace(width=cluster_renderer.NAVI_LIVE_PANEL_W, height=478)
   renderer._trip_report_target = SimpleNamespace(texture=texture)
   renderer._trip_report_cache_valid = True
   renderer._draw_trip_report_panel_contents = lambda _state: pytest.fail("cached panel was redrawn")
@@ -308,14 +308,14 @@ def test_trip_report_cache_draws_one_texture_instead_of_panel_contents(monkeypat
   assert len(draws) == 1
   assert draws[0][0] is texture
   assert draws[0][1].height == -478.0
-  assert (draws[0][2].x, draws[0][2].y) == (1124.0, 1.0)
-  assert (draws[0][2].width, draws[0][2].height) == (792.0, 478.0)
+  assert (draws[0][2].x, draws[0][2].y) == (cluster_renderer.NAVI_LIVE_PANEL_X, 1.0)
+  assert (draws[0][2].width, draws[0][2].height) == (cluster_renderer.NAVI_LIVE_PANEL_W, 478.0)
 
 
 @pytest.mark.parametrize(
   ("panel_layout", "expected_panel_x"),
   (
-    (cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT, 1124.0),
+    (cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT, cluster_renderer.NAVI_LIVE_PANEL_X),
     (cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT, 0.0),
   ),
 )
@@ -351,7 +351,7 @@ def test_mode_two_system_dashboard_combines_runtime_detail_and_health_cards(pane
   renderer._draw_system_dashboard_panel(state)
 
   assert samples == [stats]
-  assert outer_panels[0][:4] == (expected_panel_x, 1, 792, 478)
+  assert outer_panels[0][:4] == (expected_panel_x, 1, cluster_renderer.NAVI_LIVE_PANEL_W, 478)
   assert detail == {
     "state": state,
     "panel_x": expected_panel_x + 16.0,
@@ -365,7 +365,7 @@ def test_mode_two_system_dashboard_combines_runtime_detail_and_health_cards(pane
   assert health == {
     "state": state,
     "stats": stats,
-    "bounds": (expected_panel_x + 500.0, 9.0, 276.0, 462.0),
+    "bounds": (expected_panel_x + 500.0, 9.0, 329.0, 462.0),
     "kwargs": {},
   }
 
@@ -373,7 +373,7 @@ def test_mode_two_system_dashboard_combines_runtime_detail_and_health_cards(pane
 @pytest.mark.parametrize(
   ("panel_layout", "expected_panel_x"),
   (
-    (cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT, 1124.0),
+    (cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_LEFT, cluster_renderer.NAVI_LIVE_PANEL_X),
     (cluster_renderer.CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT, 0.0),
   ),
 )
@@ -399,12 +399,12 @@ def test_mode_one_live_debug_uses_full_information_region_with_four_cards(panel_
   assert [title for title, _rows in sections] == ["LIVE DELAY", "LIVE TORQUE", "STEERING", "LATERAL PLAN"]
   assert sections[0][1][0][1] == "--% / --"
   assert sections[3][1][0][1] == "--"
-  assert panels[0][:4] == (expected_panel_x, 1, 792, 478)
+  assert panels[0][:4] == (expected_panel_x, 1, cluster_renderer.NAVI_LIVE_PANEL_W, 478)
   assert [panel[:4] for panel in panels[1:]] == [
-    (expected_panel_x + 16.0, 9.0, 375.0, 226.0),
-    (expected_panel_x + 401.0, 9.0, 375.0, 226.0),
-    (expected_panel_x + 16.0, 245.0, 375.0, 226.0),
-    (expected_panel_x + 401.0, 245.0, 375.0, 226.0),
+    (expected_panel_x + 16.0, 9.0, 401.5, 226.0),
+    (expected_panel_x + 427.5, 9.0, 401.5, 226.0),
+    (expected_panel_x + 16.0, 245.0, 401.5, 226.0),
+    (expected_panel_x + 427.5, 245.0, 401.5, 226.0),
   ]
 
 

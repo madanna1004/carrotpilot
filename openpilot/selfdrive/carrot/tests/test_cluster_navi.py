@@ -49,8 +49,10 @@ from cluster_renderer import (
   NAV_STATUS_CENTER_X,
   NAV_STATUS_CENTER_Y,
   NAV_STATUS_FONT_SIZE,
+  NAVI_LIVE_PANEL_W,
   NAVI_LIVE_PANEL_X,
   NAVI_MAP_BACKGROUND,
+  NAVI_WORLD_VIEW_SHIFT_X,
   SIDE_GAUGE_COLUMN_GAP,
   SIDE_GAUGE_LEFT_CENTER_X,
   SIDE_GAUGE_OUTLINE,
@@ -582,30 +584,22 @@ def test_navi_source_accepts_decoded_frame_behind_latest_request():
   assert source._map_frame_at_s == 123.0
 
 
-def test_disconnected_dashboard_draws_system_panel(monkeypatch):
+def test_disconnected_dashboard_says_it_is_reconnecting(monkeypatch):
   renderer = object.__new__(ClusterUiRenderer)
-  dashboard = NaviDashboardState(False, "tcp://127.0.0.1:7714")
-  state = SimpleNamespace(navi_live=None, navi_dashboard=dashboard)
-  drawn = {}
+  state = SimpleNamespace(navi_live=None, navi_dashboard=NaviDashboardState(False, "tcp://127.0.0.1:7714"))
+  drawn = []
 
-  monkeypatch.setattr(ClusterUiRenderer, "_current_theme", lambda self: SimpleNamespace())
-
-  def capture_system_panel(self, panel_state, **kwargs):
-    drawn["state"] = panel_state
-    drawn.update(kwargs)
-
-  monkeypatch.setattr(ClusterUiRenderer, "_draw_system_stats_panel", capture_system_panel)
+  monkeypatch.setattr(ClusterUiRenderer, "_current_theme", lambda self: SimpleNamespace(faint=(1, 2, 3)))
+  monkeypatch.setattr(ClusterUiRenderer, "_rounded_rect", lambda self, *args: drawn.append(args[:4]))
+  monkeypatch.setattr(ClusterUiRenderer, "_draw_text", lambda self, text, x, y, *args, **kwargs: drawn.append((text, x, y)))
+  monkeypatch.setattr(ClusterUiRenderer, "_draw_system_stats_panel", lambda *args, **kwargs: pytest.fail("not the CPU table"))
 
   renderer._draw_navi_live_panel(state)
 
-  assert drawn == {
-    "state": state,
-    "panel_x": 1124,
-    "panel_y": 1,
-    "panel_w": 792,
-    "panel_h": 478,
-    "status_text": "NAVI DISCONNECTED",
-  }
+  assert drawn == [
+    (NAVI_LIVE_PANEL_X, 1, NAVI_LIVE_PANEL_W, 478),
+    ("폰 내비 연결 끊김, 다시 연결 중", NAVI_LIVE_PANEL_X + NAVI_LIVE_PANEL_W * 0.5, 1 + 478 * 0.5),
+  ]
 
 
 def test_dark_canvas_matches_navigation_backing_without_flattening_panels():
@@ -769,12 +763,12 @@ def test_navi_or_trip_report_panel_shifts_3d_camera_modes_left():
     camera_view_mode=0,
     navi_live=None,
     navi_dashboard=dashboard,
-  )) == 398
+  )) == NAVI_WORLD_VIEW_SHIFT_X
   assert renderer._world_view_shift_x(SimpleNamespace(
     camera_view_mode=1,
     navi_live=None,
     navi_dashboard=dashboard,
-  )) == 398
+  )) == NAVI_WORLD_VIEW_SHIFT_X
   assert renderer._world_view_shift_x(SimpleNamespace(
     camera_view_mode=2,
     navi_live=None,
@@ -784,7 +778,7 @@ def test_navi_or_trip_report_panel_shifts_3d_camera_modes_left():
     camera_view_mode=0,
     navi_live=None,
     navi_dashboard=None,
-  )) == 398
+  )) == NAVI_WORLD_VIEW_SHIFT_X
 
 
 def test_turn_signals_center_on_the_active_world_or_road_camera_content():
@@ -797,12 +791,12 @@ def test_turn_signals_center_on_the_active_world_or_road_camera_content():
     camera_view_mode=0,
     navi_live=None,
     navi_dashboard=dashboard,
-  ), "left") == pytest.approx(-398)
+  ), "left") == pytest.approx(-NAVI_WORLD_VIEW_SHIFT_X)
   assert renderer._turn_signal_center_x_offset(SimpleNamespace(
     camera_view_mode=1,
     navi_live=None,
     navi_dashboard=dashboard,
-  ), "right") == pytest.approx(-398)
+  ), "right") == pytest.approx(-NAVI_WORLD_VIEW_SHIFT_X)
 
   road_camera_state = SimpleNamespace(
     camera_view_mode=2,
@@ -821,7 +815,7 @@ def test_turn_signals_center_on_the_active_world_or_road_camera_content():
     camera_view_mode=0,
     navi_live=None,
     navi_dashboard=None,
-  ), "left") == pytest.approx(-398)
+  ), "left") == pytest.approx(-NAVI_WORLD_VIEW_SHIFT_X)
 
 
 def test_road_camera_ends_exactly_where_right_navigation_panel_begins():

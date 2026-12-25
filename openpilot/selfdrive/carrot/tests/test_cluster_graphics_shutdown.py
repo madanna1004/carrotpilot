@@ -1,11 +1,14 @@
 """Interrupt cleanup at the same boundaries used by a managed HUD shutdown."""
 import ast
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 CLUSTER = Path(__file__).resolve().parents[1] / 'cluster'
+# What the renderer's open() and close() use besides raylib.
+MODULES = {'comma_screen': SimpleNamespace(keep_panel=nullcontext), 'cluster_fastray': SimpleNamespace(install=lambda _: None)}
 
 
 @pytest.mark.parametrize('failure', [RuntimeError, KeyboardInterrupt])
@@ -19,7 +22,7 @@ def test_renderer_closes_native_window_when_resource_cleanup_fails(failure):
     raise failure('interrupted resource close')
 
   renderer = SimpleNamespace(_window_open=True, _close_resources=fail)
-  scope = {'rl': SimpleNamespace(close_window=lambda: calls.append('window'))}
+  scope = {**MODULES, 'rl': SimpleNamespace(close_window=lambda: calls.append('window'))}
   exec(compile(ast.Module(body=[method], type_ignores=[]), 'renderer-close', 'exec'), scope)
   with pytest.raises(failure):
     scope['close'](renderer)
@@ -68,7 +71,7 @@ def test_context_is_owned_before_font_setup_can_be_interrupted():
                              _profile_start=lambda: 0, _profile_add=lambda *args: None, _load_font=font)
   rl = SimpleNamespace(set_trace_log_level=lambda _: None, TraceLogLevel=SimpleNamespace(LOG_WARNING=1),
                        init_window=lambda *args: calls.append('opened'), is_window_ready=lambda: True)
-  scope = {'rl': rl}
+  scope = {**MODULES, 'rl': rl}
   exec(compile(ast.Module(body=[method], type_ignores=[]), 'renderer-open', 'exec'), scope)
   with pytest.raises(KeyboardInterrupt):
     scope['open'](renderer)

@@ -129,9 +129,11 @@ def test_cluster_autorun_output_gate_preserves_debug_override(monkeypatch):
       assert name == cluster_autorun.HUD_DEBUG_PARAM
       return self.debug
 
-  assert not cluster_autorun._hud_output_allowed(FakeParams(False, 0))
-  assert cluster_autorun._hud_output_allowed(FakeParams(False, 1))
-  assert cluster_autorun._hud_output_allowed(FakeParams(True, 0))
+  for lit in (True, False):
+    monkeypatch.setattr(cluster_autorun.comma_screen, "lit", lambda lit=lit: lit)
+    assert not cluster_autorun._hud_output_allowed(FakeParams(False, 0))
+    assert cluster_autorun._hud_output_allowed(FakeParams(False, 1)) == lit  # parked: with the comma's screen
+    assert cluster_autorun._hud_output_allowed(FakeParams(True, 0))
   assert cluster_autorun.HUD_CHECK_INTERVAL_S == 0.1
 
 

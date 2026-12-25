@@ -2,6 +2,7 @@ import asyncio
 import errno
 import json
 import struct
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from openpilot.selfdrive.carrot.carrot_navi import (
   DISCOVERY_PORT,
   MAP_SCREEN_CENTER_Y_RATIO_DEFAULT,
   PROTOCOL_VERSION,
+  SilentLinkWatch,
   build_manifest,
   create_app,
   discovery_targets,
@@ -28,6 +30,12 @@ from openpilot.selfdrive.carrot.carrot_navi import (
   _safe_send_json,
 )
 from openpilot.selfdrive.carrot.carrot_navi_cereal import CarrotNaviCerealPublisher, build_carrot_navi_payload
+
+
+@pytest.fixture(autouse=True)
+def no_wifi_command(monkeypatch):
+  """A phone connection in a test must not reach the real Wi-Fi service."""
+  monkeypatch.setattr("openpilot.selfdrive.carrot.wifi_direct.refuse", lambda: True)
 
 
 def requirements_query() -> dict:
@@ -977,3 +985,56 @@ def test_payload_rejects_encoded_or_invalid_road_limit():
   speed = speed_payload(300)
   assert speed["roadLimitValid"] is False
   assert speed["roadLimitKph"] == 0
+
+
+def silent_link(watch, seconds, start=0.0, session="a", received=lambda t: 0):
+  return [t for t in (start + i for i in range(seconds)) if watch.update(t, session, received(t))]
+
+
+def test_a_silent_link_is_restarted_less_and_less_often():
+  assert silent_link(SilentLinkWatch(), 1300) == [20.0, 60.0, 140.0, 300.0, 600.0, 900.0, 1200.0]
+
+
+def test_a_link_with_data_is_left_alone():
+  assert silent_link(SilentLinkWatch(), 3600, received=lambda t: int(t)) == []
+  assert silent_link(SilentLinkWatch(), 3600, received=lambda t: int(t / 15)) == []
+
+
+def test_data_that_stops_is_noticed_from_its_last_message():
+  assert silent_link(SilentLinkWatch(), 130, received=lambda t: int(min(t, 100))) == [120.0]
+
+
+def test_only_a_healthy_link_shortens_the_wait_again():
+  watch = SilentLinkWatch()
+  assert silent_link(watch, 61) == [20.0, 60.0]
+  # restarted: two values and then nothing, as on 2026-12-23
+  silent_link(watch, 10, start=61.0, session="b", received=lambda t: 2)
+  assert watch.wait_s == 80.0
+  silent_link(watch, 40, start=71.0, session="c", received=lambda t: int(t))
+  assert watch.wait_s == 20.0
+
+
+def test_no_phone_no_restart():
+  watch = SilentLinkWatch()
+  assert silent_link(watch, 600, session="") == []
+  assert silent_link(watch, 21, start=600.0) == [620.0]
+
+
+@pytest.mark.asyncio
+async def test_the_app_is_asked_to_start_over_and_the_direct_link_refused(monkeypatch):
+  from openpilot.selfdrive.carrot import carrot_navi
+  refused = threading.Event()
+  monkeypatch.setattr(carrot_navi.wifi_direct, "refuse", refused.set)
+  monkeypatch.setattr(carrot_navi, "SILENT_LINK_FIRST_S", 0.5)
+  client = TestClient(TestServer(create_app(CarrotNaviReceiver())))
+  await client.start_server()
+  try:
+    control = await client.ws_connect("/api/navi/ws/v2/control/10.0.0")
+    await control.send_json(requirements_query())
+    assert (await control.receive_json())["type"] == "subscription_manifest"
+    message = await asyncio.wait_for(control.receive(), 5.0)
+    assert message.type in (WSMsgType.CLOSE, WSMsgType.CLOSING)
+    assert (message.data, message.extra) == (1012, "renegotiate")
+    assert refused.wait(1.0)
+  finally:
+    await client.close()

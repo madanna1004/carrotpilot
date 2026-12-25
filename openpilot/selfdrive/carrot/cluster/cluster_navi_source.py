@@ -487,8 +487,31 @@ def _ipc_value(data: Any, name: str, default: Any = None) -> Any:
         return default
 
 
+def has_idr(payload: bytes) -> bool:
+    """An H.264 access unit (Annex B) with an IDR slice: it decodes without any earlier frame."""
+    at = payload.find(b"\x00\x00\x01")
+    while 0 <= at < len(payload) - 3:
+        if payload[at + 3] & 0x1F == 5:
+            return True
+        at = payload.find(b"\x00\x00\x01", at + 3)
+    return False
+
+
+def request_media_bootstrap() -> None:
+    """Ask carrot_navi to publish the stream's configuration and pictures again, as Carrot Web does when it joins."""
+    try:
+        from openpilot.common.params import Params
+
+        Params().put_nonblocking("CarrotNaviWebBootstrapRequest", f"{time.time_ns():x}")
+    except Exception:
+        pass
+
+
 class NaviIpcMediaSource:
-    """Projects standalone carrot_navi media messages into the cluster dashboard."""
+    """Projects standalone carrot_navi media messages into the cluster dashboard.
+
+    The HUD can start in the middle of the map video, each time it wakes with the comma's screen for one. It then asks for
+    the video's configuration and the pictures it missed, and shows the map from the next key frame on."""
 
     def __init__(self, messaging_module: Any | None = None) -> None:
         if messaging_module is None:
@@ -507,10 +530,12 @@ class NaviIpcMediaSource:
         self._h264_requested_sequences: dict[str, int] = {}
         self._h264_worker = H264DecodeWorker()
         self._h264_configs: dict[str, tuple[int, bytes]] = {}
+        self._h264_started: set[str] = set()  # streams that have had a key frame since they last began
         self._last_media_at_s = 0.0
         self._map_frame_at_s = 0.0
         self._received_count = 0
         self._error: str | None = None
+        request_media_bootstrap()
 
     def update(self, navi_live: Any | None) -> NaviDashboardState:
         now_s = time.monotonic()
@@ -587,6 +612,10 @@ class NaviIpcMediaSource:
 
         kind = str(_ipc_value(data, "kind", "") or "")
         name = str(_ipc_value(data, "name", "") or "")
+        if kind in ("web_image", "web_render") and name:
+            kind = kind.removeprefix("web_")
+            if not self._missed(f"{kind}:{name}", int(_ipc_value(data, "messageType", 0))):
+                return
         if kind not in ("image", "render") or not name:
             return
         key = f"{kind}:{name}"
@@ -602,6 +631,7 @@ class NaviIpcMediaSource:
         payload = bytes(_ipc_value(data, "payload", b"") or b"")
         if not present or message_type == 4:
             self._h264_requested_sequences[key] = sequence
+            self._h264_started.discard(key)
             self._h264_worker.discard(key)
             self._store_media(NaviMediaFrame(key, sequence, False, reason=reason))
             if key == "render:map_main":
@@ -622,6 +652,12 @@ class NaviIpcMediaSource:
         elif message_type == 3:
             config_sequence, config_payload = self._h264_configs.get(key, (-1, b""))
             self._h264_requested_sequences[key] = sequence
+            keyframe = bool(int(_ipc_value(data, "flags", 0)) & H264_FLAG_KEYFRAME)
+            if key not in self._h264_started:
+                keyframe = keyframe or has_idr(payload)
+                if not keyframe:
+                    return  # joined in the middle of the video: nothing to build on yet
+                self._h264_started.add(key)
             self._h264_worker.submit(
                 _H264DecodeRequest(
                     epoch=self._media_epoch,
@@ -630,7 +666,7 @@ class NaviIpcMediaSource:
                     payload=payload,
                     config_payload=config_payload,
                     config_sequence=config_sequence,
-                    keyframe=bool(int(_ipc_value(data, "flags", 0)) & H264_FLAG_KEYFRAME),
+                    keyframe=keyframe,
                     width=width,
                     height=height,
                 )
@@ -641,6 +677,14 @@ class NaviIpcMediaSource:
 
         if key == "render:map_main":
             self._map_frame_at_s = now_s
+
+    def _missed(self, key: str, message_type: int) -> bool:
+        """Of what is published again on request, only what this HUD does not have yet: the video's configuration, after
+        which the picture starts at the next key frame, and the images."""
+        if message_type == 2 and key not in self._h264_configs:
+            self._h264_started.discard(key)
+            return True
+        return message_type == 1 and key not in self._media
 
     def _apply_h264_results(self, now_s: float) -> None:
         for result in self._h264_worker.poll():
@@ -657,6 +701,7 @@ class NaviIpcMediaSource:
         self._media_snapshot_dirty = False
         self._media_epoch += 1
         self._h264_requested_sequences.clear()
+        self._h264_started.clear()
         self._h264_worker.reset()
         self._h264_configs.clear()
         self._map_frame_at_s = 0.0

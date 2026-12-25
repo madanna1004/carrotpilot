@@ -20,6 +20,8 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
+from openpilot.selfdrive.carrot import wifi_direct
+
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 7714
@@ -30,6 +32,10 @@ CATALOG_REVISION = 1
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 CONTROL_WEBSOCKET_HEARTBEAT_S = 5.0
 STREAM_WEBSOCKET_HEARTBEAT_S = 10.0
+# A phone that is connected but silent is asked to start over (SilentLinkWatch).
+SILENT_LINK_FIRST_S = 20.0
+SILENT_LINK_MAX_S = 300.0
+SILENT_LINK_HEALTHY_S = 30.0
 BIND_RETRY_COUNT = 10
 BIND_RETRY_INTERVAL_S = 0.5
 MAP_THEMES = frozenset(("auto", "dark", "light"))
@@ -849,6 +855,10 @@ class CarrotNaviReceiver:
         "last_control_events": copy.deepcopy(self._control_events[-20:]),
       }
 
+  def session_progress(self) -> tuple[str, int]:
+    with self._lock:
+      return self._session_id, self._session_received_count
+
   def dashboard_snapshot(self) -> dict[str, Any]:
     """Return immutable record references for the in-process cluster UI.
 
@@ -1021,6 +1031,58 @@ async def _watch_map_config(app: web.Application) -> None:
     await asyncio.sleep(1.0)
 
 
+class SilentLinkWatch:
+  """When to ask a connected but silent navigation app to start over.
+
+  Seen with this car's phone on 2026-12-23 (StarPilot's receiver, same app): the app reconnected, sent two values and
+  then nothing for 37 minutes while its control connection stayed open. The wait doubles each time it does not help, as a
+  parked, idle app is silent too, and starts again from the first value once data has flowed for SILENT_LINK_HEALTHY_S."""
+
+  def __init__(self) -> None:
+    self.wait_s = SILENT_LINK_FIRST_S
+    self._session = ""
+    self._count = 0
+    self._started_s = self._heard_s = 0.0
+
+  def update(self, now_s: float, session_id: str, received: int) -> bool:
+    """session_id is empty while no app is connected. True when the link should be restarted now."""
+    if session_id != self._session:
+      self._session, self._count = session_id, received
+      self._started_s = self._heard_s = now_s
+    elif received != self._count:
+      self._count, self._heard_s = received, now_s
+      if now_s - self._started_s >= SILENT_LINK_HEALTHY_S:
+        self.wait_s = SILENT_LINK_FIRST_S
+    if not session_id or now_s - self._heard_s < self.wait_s:
+      return False
+    self._started_s = self._heard_s = now_s
+    self.wait_s = min(self.wait_s * 2.0, SILENT_LINK_MAX_S)
+    return True
+
+
+async def _watch_silent_link(app: web.Application) -> None:
+  receiver, owner, watch = app[RECEIVER_KEY], app[CONTROL_OWNER_KEY], SilentLinkWatch()
+  while True:
+    await asyncio.sleep(1.0)
+    linked = owner.socket is not None and not owner.socket.closed
+    session_id, received = receiver.session_progress()
+    if watch.update(time.monotonic(), session_id if linked else "", received):
+      print(f"[carrot_navi][WS] connected but no data ({received} messages this session); asking the app to start over", flush=True)
+      await asyncio.gather(*(
+        _safe_close_websocket(ws, 1012, b"renegotiate") for ws in tuple(app[WEBSOCKETS_KEY])
+      ), return_exceptions=True)
+
+
+async def _silent_link_context(app: web.Application):
+  task = asyncio.create_task(_watch_silent_link(app))
+  try:
+    yield
+  finally:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+      await task
+
+
 async def _map_config_context(app: web.Application):
   task = asyncio.create_task(_watch_map_config(app))
   try:
@@ -1106,6 +1168,8 @@ async def ws_control(request: web.Request) -> web.WebSocketResponse:
   _track_websocket(request, ws)
   receiver.control_connected()
   print(f"[carrot_navi][WS] control connected peer={peer} app={app_version}", flush=True)
+  # The phone offers its direct Wi-Fi link about a second after connecting. In a thread: the call waits for the Wi-Fi service.
+  threading.Thread(target=wifi_direct.refuse, name="refuse_wifi_direct", daemon=True).start()
   try:
     async for message in ws:
       if message.type != WSMsgType.TEXT:
@@ -1219,6 +1283,7 @@ def create_app(
   app[RECEIVER_KEY] = receiver or CarrotNaviReceiver()
   app[WEBSOCKETS_KEY] = set()
   app[CONTROL_OWNER_KEY] = ControlOwner()
+  app.cleanup_ctx.append(_silent_link_context)
   if map_config_reader is not None:
     app[MAP_CONFIG_READER_KEY] = map_config_reader
     app.cleanup_ctx.append(_map_config_context)

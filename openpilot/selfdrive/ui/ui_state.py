@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable
 from enum import Enum
 from openpilot.cereal import messaging, car, log
+from openpilot.common import comma_screen
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.jetlink_status import display_status as read_jetlink_status
 from openpilot.common.params import Params
@@ -370,6 +371,7 @@ class Device:
     # do initial reset
     if self._interaction_time <= 0:
       self._reset_interactive_timeout()
+      self._note_screen()
 
     self._update_wakefulness()
     self._update_brightness()
@@ -436,9 +438,14 @@ class Device:
 
     self._set_awake(ui_state.ignition or not interaction_timeout or PC)
 
+  def _note_screen(self) -> None:
+    if not PC:
+      comma_screen.note(self._awake)  # the external HUD goes dark with this screen while parked
+
   def _set_awake(self, on: bool):
     if on != self._awake:
       self._awake = on
+      self._note_screen()
       cloudlog.debug(f"setting display power {int(on)}")
       HARDWARE.set_display_power(on)
       gui_app.set_should_render(on)

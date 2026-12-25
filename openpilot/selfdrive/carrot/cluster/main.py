@@ -78,6 +78,7 @@ from cluster_h264_pipeline import (
 from cluster_live import OpenpilotLiveSource
 from cluster_models import RouteOverlay, SimulatorInput
 from cluster_navi_overlay import merge_navi_overlay_state
+from cluster_parked import parked
 from cluster_profile import GcProfileHook, ProfileReporter, freeze_gc_after_init, restore_gc_after_run
 from cluster_renderer import ClusterUiRenderer
 from cluster_screens import (
@@ -97,6 +98,7 @@ from cluster_usb_display import TuringUsbDisplay, find_supported_usb_product, pr
 from cluster_usb_pipeline import AsyncJpegUsbPipeline
 from cluster_wifi_display import create_display
 from cluster_wifi_protocol import load_config as load_wifi_config
+from openpilot.common import comma_screen
 from openpilot.common.display_scheduling import DisplayScheduler
 from openpilot.selfdrive.navdy.ambient_direct import CameraBrightness
 from openpilot.selfdrive.controls.lib.cutin_alert import CutinAlertCandidate, CutinAlertTracker
@@ -135,6 +137,11 @@ BRIGHTNESS_PARAM_POLL_SECONDS = 0.1
 # 30) on an unlit motorway at 22:00 on 2026-12-18. K = 90: 100 % in daylight, about 8 % at the sunset median and in a
 # daylight tunnel, 5 % late at night, 3 % on that motorway, where the driver set 3 % by hand because the automatic 5 %
 # (K = 120, floor 5) was too bright. (K = 240 was too bright in a dim car park on 2026-12-12.)
+# Local (Bolt, 2026-12-23): the comma 3's camera reads 3-5 times higher for the same light: 2.4 % on a clear afternoon at
+# 15:45, 12 % at 17:00, 17 % at 17:25 and 100 % (its end stop) from nightfall on, town and motorway alike. With the curve
+# above the HUD ran at 37 % in the afternoon and at its 2 % floor all evening. The driver found that far too dark, and
+# 50 % at night too dark as well, so the comma 3 has its own (K, MIN): 100 % by day and 80 % after dark, parked too.
+HUD_CAMERA_BRIGHTNESS_COMMA3 = (480.0, 80)
 HUD_CAMERA_BRIGHTNESS_K = 90.0
 HUD_CAMERA_BRIGHTNESS_MIN = 2
 HUD_CAMERA_BRIGHTNESS_MAX = 100
@@ -655,6 +662,8 @@ class ClusterHudOutputGateParamReader:
     def off_reason(self) -> str:
         if self.display_off():
             return f"{CLUSTER_DISPLAY_MODE_PARAM}=0"
+        if self.read_mode() >= 1:
+            return "the comma's screen is off and IsOnroad=0"
         return f"{CLUSTER_HUD_DEBUG_PARAM}=0 and IsOnroad=0"
 
     def screens_allowed(self, onroad: bool) -> bool:
@@ -690,7 +699,8 @@ class ClusterHudOutputGateParamReader:
             if self.display_off():
                 return False
             onroad = bool(self._params.get_bool("IsOnroad"))
-            return self.read_mode() >= 1 or onroad or self.screens_allowed(onroad)
+            parked_on = self.read_mode() >= 1 and comma_screen.lit()  # parked: on and off with the comma's screen
+            return parked_on or onroad or self.screens_allowed(onroad)
         except Exception:
             return False
 
@@ -729,12 +739,22 @@ def route_overlay_for_mode(
     return replace(overlay, panel_visible=True)
 
 
-def cluster_camera_brightness() -> CameraBrightness:
+def on_comma3() -> bool:
+    try:
+        from openpilot.system.hardware import HARDWARE
+
+        return HARDWARE.get_device_type() == "tici"
+    except Exception:
+        return False
+
+
+def cluster_camera_brightness(comma3: bool = False) -> CameraBrightness:
     """The automatic TURZX brightness's filter: the Navdy ambient light's (wide road camera exposure filtered in log
     over 2 s, 5 s camera warm-up, 10 s hold) with the HUD's curve, see HUD_CAMERA_BRIGHTNESS_K."""
+    k, low = HUD_CAMERA_BRIGHTNESS_COMMA3 if comma3 else (HUD_CAMERA_BRIGHTNESS_K, HUD_CAMERA_BRIGHTNESS_MIN)
     return CameraBrightness(
-        k=HUD_CAMERA_BRIGHTNESS_K,
-        low=HUD_CAMERA_BRIGHTNESS_MIN,
+        k=k,
+        low=low,
         high=HUD_CAMERA_BRIGHTNESS_MAX,
         hysteresis=HUD_CAMERA_BRIGHTNESS_STEP,
         step=HUD_CAMERA_BRIGHTNESS_STEP,
@@ -750,10 +770,12 @@ def resolved_usb_brightness(
     theme_mode: str = "auto",
     camera: CameraBrightness | None = None,
     now: float | None = None,
+    floor: int = 0,
 ) -> int:
     """The TURZX brightness: ClusterHudBrightness (or --usb-brightness) 1-100 as set in Carrot Web; 0 is automatic,
     from the wide road camera like the Navdy ambient light (`camera`, fed every call so it is ready when 0 is picked),
-    and from the theme (dark 20%, light 60%, with ClusterHudTheme's KST schedule) while the camera has no value."""
+    and from the theme (dark 20%, light 60%, with ClusterHudTheme's KST schedule, at least `floor`) while the camera
+    has no value."""
     camera_brightness = None
     if camera is not None:
         read = getattr(live_source, "wide_camera_exposure", None)
@@ -764,7 +786,7 @@ def resolved_usb_brightness(
         return min(100, setting)
     if camera_brightness is not None:
         return camera_brightness
-    return cluster_theme_brightness_percent(theme_mode)
+    return max(cluster_theme_brightness_percent(theme_mode), floor)
 
 
 def build_rgba_color_test_pattern(width: int, height: int) -> bytearray:
@@ -1018,11 +1040,14 @@ def run_demo(
     theme_override = normalize_cluster_theme_mode(theme_mode) if theme_mode is not None else None
     theme_param_reader = ClusterThemeParamReader() if theme_override is None else None
     active_theme_mode = theme_override or (theme_param_reader.read() if theme_param_reader is not None else "auto")
+    comma3 = on_comma3()
+    brightness_floor = HUD_CAMERA_BRIGHTNESS_COMMA3[1] if comma3 else 0
     initial_usb_brightness = resolved_usb_brightness(
         active_brightness_setting,
         None,
         auto_enabled=usb_brightness_auto_enabled,
         theme_mode=active_theme_mode,
+        floor=brightness_floor,
     )
     # Woken with the ignition off for a layout 3 screen: the panel starts dark and fades in (PanelFade).
     panel_wake = hud_mode_watch is not None and ClusterHudOutputGateParamReader().wakes_for_screen()
@@ -1030,7 +1055,7 @@ def run_demo(
     if panel_wake:
         initial_usb_brightness = 0
         print("cluster HUD woken offroad for a screen: panel fades in", flush=True)
-    usb_camera_brightness = cluster_camera_brightness()
+    usb_camera_brightness = cluster_camera_brightness(comma3)
     if output_mode in ("usb", "both"):
         usb_display = create_display(
             brightness=initial_usb_brightness,
@@ -1266,6 +1291,7 @@ def run_demo(
     next_display_pref_param_read = start_time
     next_clock_visibility_param_read = start_time
     next_fps_param_read = start_time + FPS_PARAM_POLL_SECONDS
+    next_parked_read = start_time
     next_profile_flag_read = start_time + PROFILE_FLAG_POLL_SECONDS
     next_brightness_param_read = start_time
     next_screen_mode_param_read = start_time
@@ -1726,6 +1752,9 @@ def run_demo(
                     profile.add_elapsed("source.cluster_screens", profile_stage)
                 else:
                     renderer.cluster_screen = None
+                    if parked(state) and now >= next_parked_read:
+                        next_parked_read = now + 1.0
+                        renderer.parked_readings = live_source.parked_readings()
                 profile.add_samples(live_source.profile_samples())
                 profile.add_elapsed("source.live_update", profile_stage)
             elif input_mode == "navi" and navi_source is not None:
@@ -1973,6 +2002,7 @@ def run_demo(
                     auto_enabled=usb_brightness_auto_enabled,
                     theme_mode=renderer.theme_mode,
                     camera=usb_camera_brightness,
+                    floor=brightness_floor,
                 )
                 lit = panel_lit(
                     renderer.cluster_screen if renderer.display_layout == CLUSTER_DISPLAY_MODE_LAYOUT3 else None,
