@@ -27,7 +27,7 @@ from cluster_config import (
     CLUSTER_HUD_DEBUG_PARAM,
     CLUSTER_HUD_PARAM,
     CLUSTER_ORIENTATION_PARAM,
-    CLUSTER_PANEL_LAYOUT_DRIVING_LEFT,
+    CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT,
     CLUSTER_PANEL_LAYOUT_PARAM,
     CLUSTER_RADAR_DISPLAY_PARAM,
     CLUSTER_RADAR_INFO_PARAM,
@@ -486,11 +486,11 @@ class ClusterPanelLayoutParamReader:
 
     def read(self) -> int:
         if self._params is None:
-            return CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
+            return CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT
         try:
             return normalize_cluster_panel_layout(self._params.get_int(CLUSTER_PANEL_LAYOUT_PARAM))
         except Exception:
-            return CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
+            return CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT
 
 
 class ClusterRadarInfoParamReader:

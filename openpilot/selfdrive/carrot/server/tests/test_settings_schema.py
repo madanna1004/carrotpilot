@@ -536,7 +536,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
     "Unsupported",
   ]
   panel_layout = by_name["ClusterHudPanelLayout"]
-  assert (panel_layout["min"], panel_layout["max"], panel_layout["default"]) == (0, 1, 0)
+  assert (panel_layout["min"], panel_layout["max"], panel_layout["default"]) == (0, 1, 1)
   assert panel_layout["control"] == "select"
   assert panel_layout["options"]["en"] == [
     "Driving left / info right",
@@ -577,7 +577,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   assert '{"ClusterHudBrightness", {PERSISTENT, INT, "0"}}' in params_keys
   assert '{"ClusterHudOrientation", {PERSISTENT, INT, "0"}}' in params_keys
-  assert '{"ClusterHudPanelLayout", {PERSISTENT, INT, "0"}}' in params_keys
+  assert '{"ClusterHudPanelLayout", {PERSISTENT, INT, "1"}}' in params_keys
   assert '{"ClusterHudDisplayMode", {PERSISTENT, INT, "1"}}' in params_keys
   display_mode = by_name["ClusterHudDisplayMode"]
   assert (display_mode["min"], display_mode["max"], display_mode["default"], display_mode["control"]) == (0, 6, 1, "select")

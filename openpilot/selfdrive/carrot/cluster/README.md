@@ -591,8 +591,8 @@ Replay and direct parser inputs retain their existing accumulation behavior.
 The same mode can be validated with
 `cluster_replay_usb.py ROUTE --trip-report`.
 `ClusterHudPanelLayout=0` keeps the driving view on the left and the current
-information panel on the right. Value `1` swaps the two regions without
-restarting the HUD. The information region includes screen-mode debug panels,
+information panel on the right. Value `1`, the default in this branch, swaps
+the two regions (navigation left, driving right) without restarting the HUD. The information region includes screen-mode debug panels,
 the driving report, route diagnostics, and live navigation, including panels
 made visible by `ClusterHudDebug`. Full-screen graph and navigation modes are
 not rearranged. Route replay can validate the swapped layout with

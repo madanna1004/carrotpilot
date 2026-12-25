@@ -226,7 +226,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClusterHudVehicleSlot3", {PERSISTENT, INT, "0"}},
     {"ClusterHudVehicleSlot4", {PERSISTENT, INT, "0"}},
     {"ClusterHudScreenMode", {PERSISTENT, INT, "0"}},
-    {"ClusterHudPanelLayout", {PERSISTENT, INT, "0"}},
+    {"ClusterHudPanelLayout", {PERSISTENT, INT, "1"}},
     {"ClusterHudCameraViewMode", {PERSISTENT, INT, "0"}},
     {"ClusterHudRadarInfo", {PERSISTENT, INT, "4"}},
     {"ClusterHudRadarDisplay", {PERSISTENT, INT, "0"}},
