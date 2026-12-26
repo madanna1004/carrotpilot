@@ -6,7 +6,7 @@ import importlib.util
 from openpilot.cereal import car
 from openpilot.common import jetson_models
 from openpilot.common.params import Params
-from openpilot.system.hardware import PC, TICI
+from openpilot.system.hardware import HARDWARE, PC, TICI
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 from openpilot.system.manager.parked import offroad_or_parked, restart_spawns
 from openpilot.system.wayon_camera import (wayon_ready, wayon_offroad, wayon_impact_ready,
@@ -231,6 +231,16 @@ def signal_color_observer(started: bool, params: Params, CP: car.CarParams) -> b
   return started and requested()
 
 
+def green_light_watch(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # looks at the traffic light for the greenLight notice (selfdrive/carrot/green_light.py), only while driving
+  if not started or os.path.exists("/data/carrot_green_light/disabled"):
+    return False
+  try:
+    return bool(params.get_int("StopDepartAlert") & 2)
+  except Exception:
+    return False  # a Params build without the key
+
+
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
@@ -327,6 +337,9 @@ procs = [
   # restart_spawns: started again mid-drive after compile now, from the forkserver (system/manager/parked.py)
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", and_(only_onroad, camera_handed_over), spawn=restart_spawns),
   PythonProcess("signalcolord", "openpilot.selfdrive.modeld.signal_color_shadow", signal_color_observer, spawn=True),
+  # comma three only: the lamp colors were measured with its wide camera. spawn: StopDepartAlert can start it mid-drive.
+  PythonProcess("green_light", "openpilot.selfdrive.carrot.green_light", and_(green_light_watch, camera_handed_over),
+                enabled=not PC and HARDWARE.get_device_type() == "tici", spawn=True),
   PythonProcess("jetlinkd", "openpilot.selfdrive.modeld.jetlink.daemon", always_run, enabled=TICI, restart_if_crash=True),
   # downloads and compiles the internal driving model selected in carrot web: with the car off, or parked in P with the
   # ignition on (system/manager/parked.py), where it yields the GPU, CPU and memory to the driving processes

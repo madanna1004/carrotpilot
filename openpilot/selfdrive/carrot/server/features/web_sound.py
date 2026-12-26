@@ -97,6 +97,9 @@ async def _send_sound_states(ws: web.WebSocketResponse) -> None:
     enabled = bool(sm["selfdriveState"].enabled) if _message_valid(sm, "selfdriveState") else False
     alert = _enum_raw(sm["selfdriveState"].alertSound) if _message_valid(sm, "selfdriveState") else 0
 
+    if alert == _enum_raw(AudibleAlert.prompt) and sm["selfdriveState"].alertType == "greenLight/permanent":
+      alert = _enum_raw(AudibleAlert.none)  # text only here: the comma makes one short, quiet sound (soundd)
+
     try:
       missing_for = now - float(sm.recv_time["selfdriveState"])
     except Exception:

@@ -605,7 +605,7 @@ While external navigation is connected, deceleration, countdowns, and navigation
 
 `TrafficLightDetectMode` is `0` off, `1` stop detection, or `2` stop and go detection. This is model-based assistance; the driver must always verify the signal.
 
-`StopDepartAlert` (alert to go while stopped, default `3`) shows `앞차가 출발했어요` when the lead pulls away (`1`) or `초록불로 바뀌었어요` when a red light turns green (`2`) for 3 s with a sound while the car is stopped. `3` is both and `0` is off. It works engaged or not, once per stop, and looks the same on the C3, C3X, C4 and Carrot Web. See [alert to go while stopped](speed-deceleration.md#stop-depart-alert) for the exact conditions.
+`StopDepartAlert` (alert to go while stopped, default `3`) shows `앞차가 출발했어요` when the lead pulls away (`1`) or `초록불로 바뀌었어요` when a red light turns green (`2`) for 3 s with a sound while the car is stopped. `3` is both and `0` is off. It works engaged or not, once per stop, and looks the same on the C3, C3X, C4 and Carrot Web. A comma three also looks at the lamps with its wide camera, so it tells the green light with `TrafficLightDetectMode` `0` as well. The green light sound is one short, quiet tone, only if the car still stands after 2 s. See [alert to go while stopped](speed-deceleration.md#stop-depart-alert) for the exact conditions.
 
 ### Accel & Drive Mode, Gap & Lead Car, Stop & Resume — 46 settings overall, 34 on Hyundai/Kia/Genesis
 

@@ -56,7 +56,7 @@ COMPILE_NOW_MAX_S = 45 * 60
 COMPILE, JETSON_DISK = "compile", "jetson-disk"   # the jobs that may ask for it
 JOB_STALE_S = 20.0      # a job that renews its request is gone when it has not done so for this long
 COMPILE_NOW_STOPS = (
-  "modeld", "dmonitoringmodeld", "signalcolord",
+  "modeld", "dmonitoringmodeld", "signalcolord", "green_light",
   "camerad", "encoderd", "stream_encoderd", "carrot_vision_encoderd", "carrot_webrtcd", "loggerd",
   "wayon_camerad", "wayon_encoderd", "wayon_cloud", "wayon_impactd", "wayon_live", "wayon_relay",
   "carrot_cluster", "carrot_man", "xiaoge_data", "jetson_image", "jetson_models",

@@ -34,6 +34,9 @@ if HARDWARE.get_device_type() == "tizi":
 
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
 ButtonType = car.CarState.ButtonEvent.Type
+GREEN_LIGHT = -2  # not an AudibleAlert: the short, quiet sound of the greenLight notice
+GREEN_LIGHT_ALERT = "greenLight/permanent"
+GREEN_SOUND_AFTER_S = 2.0  # the text first; the sound only if the car still stands then
 
 
 sound_list: dict[int, tuple[str, int | None, float]] = {
@@ -76,6 +79,7 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   AudibleAlert.audio10: ("audio_10.wav", None, MAX_VOLUME),
   AudibleAlert.radarCutin: ("prompt.wav", 1, MAX_VOLUME),
   AudibleAlert.systemReady: ("prompt.wav", 1, MAX_VOLUME),
+  GREEN_LIGHT: ("green_light.wav", 1, MAX_VOLUME),
 }
 if HARDWARE.get_device_type() == "tizi":
   sound_list.update({
@@ -176,6 +180,8 @@ def linear_resample(samples, original_rate, new_rate):
 
 
 class Soundd:
+  green_since: float | None = None
+
   def __init__(self):
     self.params = Params()
     self.soundVolumeAdjust = 1.0
@@ -295,6 +301,16 @@ class Soundd:
       # The same WAV may now belong to a different event; do not retain DM gain.
       self.current_alert_type = alert_type
 
+  def quiet_green_light(self, sm, new_alert, alert_type, now):
+    """The owner wants as little sound as possible at a green light (2026-12-26)."""
+    if alert_type != GREEN_LIGHT_ALERT or new_alert != AudibleAlert.prompt:
+      self.green_since = None
+      return new_alert
+    if self.green_since is None:
+      self.green_since = now
+    late = now - self.green_since >= GREEN_SOUND_AFTER_S
+    return GREEN_LIGHT if late and sm['carState'].standstill else AudibleAlert.none
+
   def update_carrot_alert(self, sm, new_alert):
     if new_alert == AudibleAlert.none:
       count_down = sm['carrotMan'].leftSec
@@ -313,6 +329,7 @@ class Soundd:
     if sm.updated['selfdriveState'] or sm.updated['carrotMan']:
       new_alert = sm['selfdriveState'].alertSound.raw
       alert_type = sm['selfdriveState'].alertType if new_alert != AudibleAlert.none else ""
+      new_alert = self.quiet_green_light(sm, new_alert, alert_type, time.monotonic())
       new_alert = self.update_carrot_alert(sm, new_alert)
       self.update_alert(new_alert, alert_type)
     elif check_selfdrive_timeout_alert(sm):

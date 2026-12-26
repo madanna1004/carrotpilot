@@ -18,7 +18,10 @@ Green: longitudinalPlan.trafficState is the planner's model reading (carrot_func
 signal start guard): red while the model plans to stay, green once it plans to go. While standing still with no radar
 lead within NO_LEAD_M it must read red for RED_ARM_S, then green for GREEN_HOLD_S. A lead that close owns the stop
 (its departure is the lead notice), and its moves would also turn the model green. TrafficLightDetectMode 0 or the
-High driving mode keep trafficState off, so no green notice then."""
+High driving mode keep trafficState off, so no green notice then.
+
+camera_green is the second source of the green notice: the wide camera saw our light change (carrot/green_light.py). It
+needs no red reading of the model and works with TrafficLightDetectMode 0 as well."""
 from openpilot.cereal import log
 
 EventName = log.OnroadEvent.EventName
@@ -79,7 +82,7 @@ class StopDepartNotice:
     self.green_for = 0.0
 
   def update(self, dt: float, *, mode: int, stopped: bool, gas: bool, radar_ok: bool, lead_status: bool,
-             d_rel: float, v_lead: float, plan_ok: bool, traffic_state: int):
+             d_rel: float, v_lead: float, plan_ok: bool, traffic_state: int, camera_green: bool = False):
     """One selfdrived frame. stopped: carState.standstill in a forward gear. Returns leadDeparting, greenLight or None."""
     if not stopped:
       self.reset()
@@ -89,6 +92,9 @@ class StopDepartNotice:
       self.done = True
     if self.done or mode == 0:
       return None
+    if camera_green and mode & MODE_GREEN and radar_ok:
+      self.done = True
+      return EventName.greenLight
 
     lead_seen = radar_ok and lead_status
     lead_near = lead_seen and d_rel < NO_LEAD_M

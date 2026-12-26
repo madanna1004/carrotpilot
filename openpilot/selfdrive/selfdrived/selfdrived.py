@@ -27,6 +27,7 @@ from openpilot.selfdrive.selfdrived.fast_car_warning import FAST_CAR_DEFAULT_KPH
 from openpilot.selfdrive.selfdrived.low_speed_lane_alert import LowSpeedLaneAlert, line_gaps
 from openpilot.selfdrive.selfdrived.pass_advisory import PassAdvisory
 from openpilot.selfdrive.selfdrived.stop_depart_notice import StopDepartNotice, read_stop_depart_mode
+from openpilot.selfdrive.carrot.green_light import CameraGreen, car_ahead
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
@@ -180,12 +181,14 @@ class SelfdriveD:
     self.atc_type_last = ""
     self.always_lateral_on: bool | None = None  # last carState Always Lateral seen (None: none yet this run)
     self.stop_depart = StopDepartNotice()
+    self.camera_green = CameraGreen()
     self.low_speed_lane = LowSpeedLaneAlert()
 
 
     # Remote access, maintenance and the optional display do not supply driving data.
     # Manager still logs their failures and restarts them.
-    self.ignored_processes = {'jetson_maintenance', 'jetson_image', 'jetson_models', 'comma_remote', 'carrot_cluster', 'navdy_bridge', 'mapsd'}
+    self.ignored_processes = {'jetson_maintenance', 'jetson_image', 'jetson_models', 'comma_remote', 'carrot_cluster', 'navdy_bridge', 'mapsd',
+                              'green_light'}
     # Some comma three with NVMe experience dropouts mid-drive that crash loggerd.
     if HARDWARE.get_device_type() == 'tici' and os.path.exists('/dev/nvme0'):
       self.ignored_processes.add('loggerd')
@@ -448,9 +451,11 @@ class SelfdriveD:
     # Stopped behind a lead that drives off, or at a red light that the model sees turn green: a 3 s notice, engaged or
     # not (user request 2026-12-11). Alert only; StopDepartAlert picks which.
     lead = self.sm['radarState'].leadOne
+    stopped = bool(CS.standstill) and CS.gearShifter not in (GearShifter.park, GearShifter.reverse)
+    camera_green = self.camera_green.update(time.monotonic_ns(), waiting=stopped and not CS.leftBlinker, ahead=car_ahead(self.sm['radarState']))
     event = self.stop_depart.update(
       DT_CTRL, mode=self.stop_depart_mode,
-      stopped=bool(CS.standstill) and CS.gearShifter not in (GearShifter.park, GearShifter.reverse),
+      stopped=stopped, camera_green=camera_green,
       gas=bool(CS.gasPressed), radar_ok=self.sm.valid['radarState'] and self.sm.alive['radarState'],
       lead_status=bool(lead.status), d_rel=float(lead.dRel), v_lead=float(lead.vLeadK),
       plan_ok=self.sm.valid['longitudinalPlan'] and self.sm.alive['longitudinalPlan'],

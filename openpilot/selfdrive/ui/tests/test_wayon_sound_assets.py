@@ -18,6 +18,7 @@ ASSETS = Path(__file__).resolve().parents[2] / 'assets'
 SOUNDD = ASSETS.parent / 'ui/soundd.py'
 MANIFEST = json.loads((ASSETS / 'sounds/wayon_audio.json').read_text())
 AudibleAlert = car.CarControl.HUDControl.AudibleAlert
+OWN_SOUNDS = {'green_light.wav'}  # not from Wayon: the quiet sound of the green light notice (2026-12-26)
 
 
 def test_pinned_upstream_and_complete_language_mapping():
@@ -67,8 +68,8 @@ def test_all_existing_sound_routes_resolve_without_generic_fallback(directory):
   names = {node.elts[0].value for node in ast.walk(tree) if isinstance(node, ast.Tuple)
            and node.elts and isinstance(node.elts[0], ast.Constant)
            and isinstance(node.elts[0].value, str) and node.elts[0].value.endswith('.wav')}
-  assert names.issubset(MANIFEST['mapping'])
-  assert {p.name for p in (ASSETS / directory).glob('*.wav')} == set(MANIFEST['mapping'])
+  assert names.issubset(set(MANIFEST['mapping']) | OWN_SOUNDS)
+  assert {p.name for p in (ASSETS / directory).glob('*.wav')} == set(MANIFEST['mapping']) | OWN_SOUNDS
   for name in names:
     assert (ASSETS / directory / name).is_file(), name
 
@@ -84,7 +85,7 @@ def player(request):
     'cloudlog': SimpleNamespace(error=lambda message: pytest.fail(message), warning=lambda message: pytest.fail(message)),
   }
   tree = ast.parse(SOUNDD.read_text())
-  constants = {'SAMPLE_RATE', 'MAX_VOLUME', 'MIN_VOLUME', 'AMBIENT_DB', 'DB_SCALE', 'VOLUME_BASE'}
+  constants = {'SAMPLE_RATE', 'MAX_VOLUME', 'MIN_VOLUME', 'AMBIENT_DB', 'DB_SCALE', 'VOLUME_BASE', 'GREEN_LIGHT'}
   functions = {'sound_asset_dir_for_language', 'resolve_sound_path', 'linear_resample', 'dm_warning_volume'}
   # Execute the production asset table, hardware override and methods without
   # importing native IPC, creating Params, or opening a speaker stream.
