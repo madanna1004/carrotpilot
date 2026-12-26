@@ -9,6 +9,7 @@ import time
 
 from aiohttp import web
 
+from openpilot.common import jetson_nap
 from tools.jetlink import image_store, job_log  # noqa: TID251 - top-level JetLink tools
 
 from .remote_support import ROOT, STATE_KEY, response, validate_request
@@ -18,7 +19,7 @@ STATUS = {'disk': Path('/dev/shm/hl-jetson-disk.json'), 'update': Path('/dev/shm
 SEEN = Path('/dev/shm/hl-jetson-seen.json')
 STATE = Path('/data/hl-jetson')
 ACTIONS = {'disk-start': ('disk', 'start', {'disk', 'token', 'version', 'metered', 'mobile', 'in_p'}), 'disk-cancel': ('disk', 'cancel', set()),
-           'update-check': ('update', 'check', set()), 'update-start': ('update', 'start', set()),
+           'update-check': ('update', 'check', {'auto'}), 'update-start': ('update', 'start', set()),
            'image-get': ('image', 'get', {'version'}), 'image-stop': ('image', 'stop', set()), 'image-delete': ('image', 'delete', set())}
 RELEASE = ROOT / 'tools/jetlink/jetson_image.json'
 FRESH = 600
@@ -131,6 +132,7 @@ async def get_status(request):
   state = request.app[STATE_KEY]
   disk = job('disk')
   value = {'ok': True, 'csrf': state.jetson_csrf if tailnet else state.csrf, 'disk': disk, 'update': job('update'), 'paired': paired(), 'seen': seen(),
+           'asleep': jetson_nap.napping(),
            'image': await asyncio.to_thread(image_store.report, read(RELEASE))}
   if request.query.get('look') == '1' and not (disk and disk.get('state') in ('running', 'paused')):
     try:
@@ -171,6 +173,8 @@ async def action(request):
       return response(await helper(tool, name, body))
     if tool == 'image' and name != 'delete':
       return response(await asyncio.to_thread(image, name, **body))
+    if tool == 'update' and body.pop('auto', None) is not True:  # auto: the page looks by itself, which keeps no Jetson awake.
+      await asyncio.to_thread(jetson_nap.rouse)
     async with request.app[LOCK_KEY]:  # Deleting too: an SSD job that is just starting counts on the files.
       return response(await (asyncio.to_thread(image, name) if tool == 'image' else helper(tool, name, body)))
   except HelperError as error:

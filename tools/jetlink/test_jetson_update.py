@@ -887,6 +887,41 @@ def test_too_little_memory_is_said_before_anything_is_read(monkeypatch):
     release.upgrade(state=None, connect=lambda state: (None, None), refusal=lambda: None)
 
 
+def test_the_updates_own_lock_says_whether_it_runs(monkeypatch, tmp_path):
+  import fcntl
+  held, lock = tmp_path / 'locks', tmp_path / 'lock'
+  monkeypatch.setattr(release, 'LOCK', lock)
+  assert release.working(held) is False  # none since the comma started
+  lock.touch()
+  me = lock.stat()
+  name = f'{os.major(me.st_dev):02x}:{os.minor(me.st_dev):02x}:{me.st_ino}'
+  for text, expected in ((f'1: FLOCK  ADVISORY  WRITE 38 00:14:9 0 EOF\n2: FLOCK  ADVISORY  WRITE 40 {name} 0 EOF\n', True),
+                         (f'1: POSIX  ADVISORY  WRITE 38 {name} 0 EOF\n', False), (f'1: FLOCK  ADVISORY  WRITE 38 {name}1 0 EOF\n', False), ('', False)):
+    held.write_text(text)
+    assert release.working(held) is expected
+  held.unlink()
+  with pytest.raises(OSError):  # Unknown is not no (jetson_nap.Policy.running).
+    release.working(held)
+  if Path('/proc/locks').exists():
+    assert not release.working()
+    with lock.open() as file:
+      fcntl.flock(file, fcntl.LOCK_EX)
+      assert release.working()
+
+
+@pytest.mark.parametrize('sleep', [0, 10])
+def test_an_update_that_hangs_is_ended(monkeypatch, tmp_path, sleep):
+  """It would keep a Jetson awake that sleeps otherwise."""
+  from openpilot.common import jetson_nap
+  monkeypatch.setattr(jetson_nap, 'setting', lambda: sleep)
+  started = []
+  monkeypatch.setattr(release, 'STATUS', tmp_path / 'status')
+  monkeypatch.setattr(release, 'running', lambda: False)
+  monkeypatch.setattr(release, 'refusal', lambda: None)
+  monkeypatch.setattr(release.comma_job, 'start', lambda unit, *command, properties=(): started.append((unit, command[-1], *properties)))
+  assert release.start() == {'started': True} and started == [('hl-jetson-update', 'run', *(['RuntimeMaxSec=3600'] if sleep else []))]
+
+
 def test_a_start_that_never_becomes_ready_goes_back(jetson, monkeypatch, tmp_path):
   finish(jetson, bundle())
   before = jetson.tree()
@@ -1001,20 +1036,24 @@ def test_login_tries_every_disk(tmp_path, monkeypatch):
     (folder / 'known_hosts').write_text(manage_jetson.ALIAS + ' ' + host + '\n')
 
   def locate(folder, user, usb, peers):
-    tried.append(folder.name)
-    if folder.name != 'disk-00000001':
+    tried.append((folder.name, *peers))
+    if folder.name != 'disk-00000001' or peers != ['192.168.60.49']:
       raise ConnectionError
     return 'host', ['ssh']
 
   monkeypatch.setattr(v3_usb, 'locate', locate)
-  assert v3_usb.login(tmp_path, None, 'usb0', []) == ('host', ['ssh'])
-  assert tried == ['nx', 'disk-00000002', 'disk-00000001']
+  peers = ['192.168.60.7', '192.168.60.49', '192.168.60.2']
+  assert v3_usb.login(tmp_path, None, 'usb0', peers) == ('host', ['ssh'])
+  # Every one of them at one address first. Only an address that is no longer used takes long, and the usual one may be known already.
+  boards = ['nx', 'disk-00000002', 'disk-00000001']
+  assert tried == [(name, address) for address in ('192.168.60.2', '192.168.60.7', '192.168.60.49') for name in boards]
   # One damaged registration does not hide the others, and alone it is an error that says so.
-  for damage in ('{', '{}'):
+  config = manage_jetson.read_json(v3_usb.directory(tmp_path, 'nx') / 'config.json')
+  for damage in ('{', '{}', '[]', json.dumps({**config, 'host': None})):
     (v3_usb.directory(tmp_path, 'nx') / 'config.json').write_text(damage)
-    assert v3_usb.login(tmp_path, None, 'usb0', []) == ('host', ['ssh'])
-    with pytest.raises((ValueError, KeyError)):
-      v3_usb.login(tmp_path, 'nx', 'usb0', [])
+    assert v3_usb.login(tmp_path, None, 'usb0', peers) == ('host', ['ssh'])
+    with pytest.raises((ValueError, KeyError, AttributeError, TypeError)):
+      v3_usb.login(tmp_path, 'nx', 'usb0', peers)
   assert v3_usb.enrolled(tmp_path)
 
 

@@ -320,7 +320,7 @@ def test_jetson_check_uses_pinned_usb_first(monkeypatch):
 
 
 def request(peer='192.168.0.2', host='192.168.0.10:7000', local='192.168.0.10', port=7000, **headers):
-  return SimpleNamespace(remote=peer, host=host, scheme='http', headers=headers,
+  return SimpleNamespace(remote=peer, host=host, scheme='http', headers=headers, get={}.get,
     transport=SimpleNamespace(get_extra_info=lambda key: (local, port)))
 
 
@@ -504,6 +504,44 @@ def test_jetson_web_uses_live_snapshot_not_cached_hello(monkeypatch, tmp_path):
   assert value['health']['addresses'] == [] and value['health']['temp_c'] is None
 
 
+@pytest.fixture(autouse=True)
+def nap(monkeypatch):
+  monkeypatch.setattr(api.jetson_nap, 'setting', lambda: 0)
+
+
+@pytest.mark.parametrize('tailnet', [False, True])
+def test_a_sleeping_jetson_is_woken(monkeypatch, tmp_path, tailnet):
+  async def scenario():
+    did = []
+
+    async def runner(name, body):
+      did.append(name)
+      return {'ok': True, 'jetlink': {}}
+    monkeypatch.setattr(api.jetson_nap, 'WAKE', tmp_path / 'wake')
+    monkeypatch.setattr(api.jetson_nap, 'setting', lambda: 10)
+    monkeypatch.setattr(api.jetson_nap, 'rouse', lambda: did.append('rouse'))
+    monkeypatch.setattr(api.jetson_models.jetlink_status, '_snapshot', lambda: (0, {}, {'state': 'waiting', 'preparation': {'stage': 'nap'}}, {}))
+    monkeypatch.setattr(api, 'validate_request', lambda request, mutate=False, jetson=False: tailnet)
+    app = web.Application()
+    api.register(app)
+    state = app[api.STATE_KEY]
+    state.runner = runner
+    async with TestClient(TestServer(app)) as client:
+      value = await (await client.get('/api/jetson')).json()
+      assert value['nap'] == {'minutes': 10, 'asleep': True, 'why': None, 'errand': False}
+      assert value['selection']['compatible']  # A model can be asked for: that wakes it.
+      headers, body = {'X-HL-CSRF': value['csrf']}, {'action': 'jetson-wake', 'confirmed': True}
+      assert (await client.post('/api/remote_support', headers={'X-HL-CSRF': 'x'}, json=body)).status == 403
+      assert (await client.post('/api/remote_support', headers=headers, json={**body, 'more': 1})).status == 400
+      assert not (tmp_path / 'wake').exists()
+      assert (await client.post('/api/remote_support', headers=headers, json=body)).status == 202 and (tmp_path / 'wake').exists()
+      did.clear()
+      assert (await client.post('/api/remote_support', headers=headers, json={'action': 'jetson-check', 'confirmed': True})).status == 202
+      await state.task
+      assert did == ['rouse', 'jetson-check']
+  asyncio.run(scenario())
+
+
 def test_jetson_api_and_cached_login_expiry(monkeypatch):
   async def scenario():
     async def runner(action, body):
@@ -542,6 +580,8 @@ def test_jetson_model_queue_requires_confirmed_hash_without_helper(monkeypatch, 
     jm = api.jetson_models
     monkeypatch.setattr(jm, 'ROOT', tmp_path)
     monkeypatch.setattr(jm, 'MIRROR', tmp_path / 'mirror')
+    monkeypatch.setattr(jm, 'FILES', tmp_path / 'files')
+    monkeypatch.setattr(jm, 'WORK', tmp_path / 'work')
     monkeypatch.setattr(jm.jetlink_status, '_snapshot', lambda: (0, {}, {}, {}))
     app = web.Application()
     api.register(app)
@@ -571,7 +611,17 @@ def test_jetson_model_queue_requires_confirmed_hash_without_helper(monkeypatch, 
       gone = next(m for m in models if m.get('unavailable'))
       response = await client.post(path, headers=headers, json={**body, 'sha': gone['sha']})
       assert response.status == 409 and '받을 수 있는 서버' in (await response.json())['error']
-      assert not jm.read('requested') and calls == ['jetson-status']
+      assert not jm.read('requested')
+      # Ahead of time: a list, and no choice
+      body = {'action': 'jetson-model-ahead', 'sha': models[0]['sha'], 'wanted': True, 'confirmed': True}
+      for change in ({'confirmed': False}, {'sha': '../../file', 'wanted': False}, {'sha': None}, {'wanted': 1}, {'more': 1}):
+        assert (await client.post(path, headers=headers, json={**body, **change})).status == 400
+      assert (await client.post(path, headers=headers, json={**body, 'sha': gone['sha']})).status == 409 and jm.ahead() == {}
+      response = await client.post(path, headers=headers, json=body)
+      selection = (await response.json())['selection']
+      assert response.status == 202 and selection['ahead'] == [{'sha': models[0]['sha'], 'failed': '', 'here': False}] and not selection['pending']
+      response = await client.post(path, headers=headers, json={**body, 'wanted': False})
+      assert response.status == 202 and (await response.json())['selection']['ahead'] == [] and calls == ['jetson-status']
 
   asyncio.run(scenario())
 

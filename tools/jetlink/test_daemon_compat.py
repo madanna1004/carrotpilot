@@ -65,6 +65,8 @@ def test_phone_checks_data_role_not_power_role(tmp_path, monkeypatch, mode):
   ('auto', 'usb-v2'), ('auto', 'usb-exhausted'), ('auto', 'usb-pinned'),
   ('auto', 'usb-unsafe'), ('auto', 'brief-detach'),
   ('auto', 'usb-late'), ('auto', 'ncm-cleanup-unsafe'),
+  ('ios', 'cable-late'), ('auto', 'cable-late'), ('auto', 'cable-owner-unsafe'),
+  ('auto', 'switch'), ('auto', 'switch-silent'), ('auto', 'switch-replug'), ('auto', 'usb-cable-late'), ('auto', 'cable-kept'),
 ])
 @pytest.mark.parametrize('management_enabled', [False, True])
 def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch, mode, scenario, management_enabled):
@@ -94,12 +96,21 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
   monkeypatch.setattr(daemon, 'TRANSPORT_MODE', 'usb')
   monkeypatch.setattr(daemon, 'update_affinity', lambda: None)
   monkeypatch.setattr(daemon, 'host_attached', lambda: attached[0])
-  monkeypatch.setattr(daemon, 'publish', lambda state, **kw: reports.append((state, kw)))
+  def publish(state, **kw):
+    if len(reports) > 200:
+      raise KeyboardInterrupt('the daemon goes round and round')
+    reports.append((state, kw))
+  monkeypatch.setattr(daemon, 'publish', publish)
   def sleep(delay):
     assert scenario != 'stop', 'must not rebind while waiting for the phone dial'
     if reports[-1][0] == 'blocked':
+      if scenario in ('cable-late', 'usb-cable-late') or (scenario in ('cable-owner-unsafe', 'cable-kept') and len(reports) < 30):
+        assert delay == 1
+        return
       raise KeyboardInterrupt
-    if delay == 1:
+    if scenario in ('switch', 'switch-silent', 'switch-replug') and delay == 1:
+      assert reports[-1][0] == ('waiting' if scenario == 'switch-replug' else 'loading')
+    elif delay == 1:
       assert reports[-1][0] == 'waiting'
       attached[0] = True
     else:
@@ -118,8 +129,14 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
     assert management is (management_enabled and mode == 'usb')
     calls.append(('setup', value))
   monkeypatch.setattr(daemon, 'setup_gadget', setup_gadget)
-  owner = SimpleNamespace(close=lambda: calls.append('owner.close'), bound_udc='controller', _configured=lambda: True)
-  if scenario in ('usb-success', 'usb-fail', 'usb-v2', 'usb-exhausted', 'usb-pinned', 'usb-unsafe', 'usb-late'):
+  def close_owner():
+    calls.append('owner.close')
+    if scenario == 'cable-owner-unsafe':
+      raise daemon.UnsafeCleanupError('controller remains bound')
+  owner = SimpleNamespace(close=close_owner, bound_udc='controller', _configured=lambda: True)
+  monkeypatch.setattr(daemon, 'CLEANUP_RETRY', 0., raising=False)
+  if scenario in ('usb-success', 'usb-fail', 'usb-v2', 'usb-exhausted', 'usb-pinned', 'usb-unsafe', 'usb-late', 'switch', 'switch-silent', 'switch-replug',
+                  'usb-cable-late'):
     monkeypatch.setattr(daemon.AutoTransport, 'GRACE', 0.)
   if scenario == 'usb-late':
     monkeypatch.setattr(daemon.AutoTransport, 'RETRY_GRACE', 0.)
@@ -153,20 +170,36 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
       calls.append('cable.close')
       if scenario == 'ncm-cleanup-unsafe':
         raise RuntimeError('owned network cleanup failed')
+      if scenario in ('cable-late', 'cable-owner-unsafe', 'usb-cable-late') and calls.count('cable.close') <= 2:
+        raise daemon.MobileLinkError('helper dnsmasq did not stop within five seconds')
+      if scenario == 'cable-kept' and calls.count('cable.close') <= 2:
+        raise (daemon.MobileLinkError if calls.count('cable.close') == 1 else daemon.UnsafeCleanupError)('reader is still running')
   monkeypatch.setattr(daemon, 'MobileCable', Cable)
   class Client:
     last_state = None
     spec = link.SPEC
+    dead = False
     def __init__(self, transport, **kw):
-      expected = owner if (scenario in ('usb-success', 'usb-late', 'ncm-unavailable') or
+      expected = owner if (scenario in ('usb-success', 'usb-late', 'ncm-unavailable', 'switch', 'switch-silent', 'switch-replug', 'usb-cable-late') or
                           (scenario in ('usb-fail', 'usb-pinned', 'usb-unsafe') and calls.count('hello') == 0) or
                           (scenario in ('usb-v2', 'usb-exhausted') and calls.count('hello') < 2)) else (
         phone if mode in ('auto', 'ios') else owner)
       assert transport is expected
-      assert transport.protocol_version == (2 if transport is owner and calls.count('hello') == 1 else 3)
+      first = transport is owner and calls.count('hello') == 1
+      assert transport.protocol_version == (2 if first and scenario not in ('usb-cable-late', 'switch-replug') else 3)
       self.t = transport
     def hello(self, timeout=None):
       calls.append('hello')
+      if scenario in ('switch', 'switch-silent', 'switch-replug'):
+        assert timeout == (3. if calls.count('hello') == 1 or scenario == 'switch-replug' else None)
+        if calls.count('hello') == 2 and scenario != 'switch-replug':
+          assert self.spec is self.last_state is None and self.orin_v3 is False
+          if scenario == 'switch-silent':
+            raise LinkTimeout('no answer')
+        return {'protocol': 3, 'backend': 'trt', 'device': 'orin', 'loaded': str(calls.count('hello')), 'ssikssik_n16': 1}
+      if scenario == 'usb-cable-late':
+        assert timeout == 3.  # each time the first word to a host that nobody knows
+        return {'protocol': 3, 'backend': 'trt', 'device': 'orin', 'carrot_host': 'jetson'}
       if self.t is owner and mode == 'auto':
         assert timeout == (None if scenario == 'ncm-unavailable' else 3.)
         if (scenario in ('usb-fail', 'usb-pinned', 'usb-exhausted', 'usb-unsafe') or
@@ -189,14 +222,30 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(
     Params=lambda: SimpleNamespace(get_bool=lambda key: key == 'IsOffroad')))
   def prepare(client, peer, offroad, connected, progress, **kw):
-    expected = 'usb' if scenario in ('usb-success', 'usb-v2', 'usb-late', 'ncm-unavailable') else ('ios' if mode == 'auto' else mode)
+    expected = 'usb' if scenario in ('usb-success', 'usb-v2', 'usb-late', 'usb-cable-late', 'ncm-unavailable') else ('ios' if mode == 'auto' else mode)
     assert kw['mode'] == expected and offroad() and connected()
     calls.append('prepare')
   monkeypatch.setattr(daemon, 'prepare', prepare)
+  def prepare_orin(client, peer, connected, progress):
+    assert peer['loaded'] == str(calls.count('hello')) and connected()
+    calls.append('prepare')
+    client.orin_v3, client.spec, client.last_state = True, link.SPEC, {'loaded': 'the model before'}
+  monkeypatch.setattr(daemon, 'prepare_orin', prepare_orin)
+  monkeypatch.setattr(daemon, 'wait_for_choice', lambda client, peer, connected, progress: peer)
+
+  def set_held(shas):
+    assert shas == []
+    raise OSError(28, 'No space left on device')
+  monkeypatch.setattr(daemon.jetson_models, 'set_held', set_held)
   def serve(*a):
     calls.append('serve')
-    if scenario in ('retry', 'detach', 'unsafe', 'brief-detach') and calls.count('serve') == 1:
-      if scenario == 'detach':
+    if scenario in ('switch', 'switch-silent', 'switch-replug') and calls.count('serve') == 1:
+      daemon.SESSION_DETACHED = scenario == 'switch-replug'  # out and in again before anyone looked
+      raise daemon.PreparationDeferred('Preparing the requested Jetson model')
+    if scenario == 'usb-cable-late' and calls.count('serve') == 1:
+      raise LinkTimeout('the Jetson went away')
+    if scenario in ('retry', 'detach', 'unsafe', 'brief-detach', 'cable-late', 'cable-owner-unsafe', 'cable-kept') and calls.count('serve') == 1:
+      if scenario in ('detach', 'cable-late', 'cable-owner-unsafe', 'cable-kept'):
         attached[0] = False
       if scenario == 'brief-detach':
         daemon.SESSION_DETACHED = True
@@ -223,6 +272,46 @@ def test_daemon_wires_mode_protocol_and_separate_ios_owner(tmp_path, monkeypatch
   if scenario == 'ncm-cleanup-unsafe':
     assert calls.count(('setup', 'auto')) == 1 and ('setup', 'usb') not in calls
     assert reports[-2][0] == 'blocked' and 'hello' not in calls
+    return
+  if scenario == 'cable-late':
+    # 2026-12-26: a model change took the link down 1.5 s after it had come up. Its DHCP server ended a moment too late, and the
+    # Jetson stayed away until the comma's next start. Once the cable does close, the link is set up again.
+    assert calls.count('cable.close') == 4 and calls.count('serve') == 2  # late, late, done; and the end of the program
+    assert calls.count(('setup', mode)) == 2
+    assert [state for state, _ in reports].count('blocked') == 1
+    states = [state for state, _ in reports]
+    assert 'connecting' in states[states.index('blocked'):]
+    return
+  if scenario == 'usb-cable-late':
+    # Another host may be on the cable by now, so the choice between USB and the network starts from nothing.
+    assert calls.count('cable.close') == 4 and calls.count('serve') == calls.count('hello') == calls.count('cable.accept') == 2
+    states = [state for state, _ in reports]
+    assert states.count('blocked') == 1 and states[states.index('blocked') + 1:][:2] == ['waiting', 'connecting']
+    return
+  if scenario == 'cable-kept':
+    # What did not close is not only late: no third try.
+    assert calls.count('cable.close') == 2 and calls.count(('setup', mode)) == 1 and reports[-2][0] == 'blocked'
+    assert 'reader is still running' in reports[-2][1]['error']
+    return
+  if scenario == 'cable-owner-unsafe':
+    # A controller that may still be bound is no matter of time: neither it nor the cable is touched again.
+    assert calls.count('cable.close') == 1 and calls.count('owner.close') == 1
+    assert calls.count(('setup', mode)) == 1 and reports[-2][0] == 'blocked'
+    return
+  if scenario == 'switch':
+    # Another model is another HELLO. The USB stays, and with it the network of the display data for the panel at the Jetson.
+    assert calls.count(('setup', 'auto')) == 1 and calls.count('cable.close') == calls.count('client.close') == 1
+    assert calls.count('hello') == calls.count('prepare') == calls.count('serve') == 2
+    assert calls.index('cable.close') > len(calls) - 5  # the end of the program
+    assert not any(state in ('blocked', 'retrying', 'waiting') for state, _ in reports)
+    return
+  if scenario == 'switch-replug':
+    assert calls.count(('setup', 'auto')) == 2 and calls.count('hello') == calls.count('serve') == 2
+    assert calls.index('cable.close') < len(calls) - calls[::-1].index('hello') - 1
+    return
+  if scenario == 'switch-silent':
+    assert calls.count(('setup', 'auto')) == 2 and calls.count('hello') == 3 and calls.count('serve') == 2
+    assert [report['error'] for state, report in reports if state == 'retrying'] == ['no answer']
     return
   if scenario == 'usb-late':
     assert calls.count('hello') == 3 and calls.count('serve') == 1

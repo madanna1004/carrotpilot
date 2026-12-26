@@ -46,7 +46,8 @@ function panel() {
   const options = () => el("jetsonModelSelect").rows.flatMap((row) => row.rows.length ? row.rows : [row]);
   const facts = () => Object.fromEntries(el("jetsonLinkFacts").rows.map((row) => row.rows.map((cell) => cell.textContent)));
   const pick = (sha) => { el("jetsonModelSelect").value = sha; el("jetsonModelSelect").onchange(); };
-  return { context, el, card, options, facts, pick, sent, toasts };
+  const ahead = () => el("jetsonModelsAhead").hidden ? [] : el("jetsonModelsAhead").rows.map((row) => [...row.rows[0].rows.map((cell) => cell.textContent), row.className, ...row.rows.slice(1).map((b) => b.textContent)]);
+  return { context, el, card, options, facts, pick, ahead, sent, toasts };
 }
 
 test("the card says in one line what the Jetson does", () => {
@@ -137,6 +138,60 @@ test("a model whose engine disappears behind the dialog is not sent", async () =
   assert.equal(el("btnJetsonModelApply").hidden, true);
 });
 
+test("a choice that is made ready beside the present model says that driving goes on", () => {
+  const { context, card } = panel();
+  const show = (s) => { context.updateJetsonPanel(answer({ pending: "b", active: "a", ...s })); return card(); };
+  const building = show({ work: { sha: "b", stage: "build", fraction: 0.5 } });
+  assert.deepEqual([building.name, building.state, building.tone, building.cancel], ["Springbok", "젯슨에 맞게 만드는 중 50%", "running", "바꾸기 취소"]);
+  assert.match(building.detail, /N16 Nav.*계속 주행/);
+  assert.equal(show({ work: { sha: "b", stage: "offline", fraction: null } }).state, "인터넷 연결을 기다리는 중");
+  // Work on another model, or none yet, is not this one's.
+  assert.equal(show({ work: { sha: "c", stage: "build", fraction: 0.5 } }).state, "정차하면 준비");
+  assert.equal(show({ work: null }).state, "정차하면 준비");
+  // The daemon's own word counts for more: it is loading.
+  assert.equal(show({ stage: "load", fraction: null, work: { sha: "b", stage: "build", fraction: 0.5 } }).name, "Springbok");
+  assert.match(show({ pending: "", failed: "b", failure: "memory" }).detail, /젯슨 메모리/);
+});
+
+test("a model is made ready ahead of time, listed, tried again and dropped", async () => {
+  const { context, el, pick, ahead, sent } = panel();
+  const button = el("btnJetsonModelAhead");
+  context.updateJetsonPanel(answer());
+  assert.deepEqual([button.hidden, ahead()], [true, []]);
+  pick("b");
+  assert.deepEqual([button.hidden, button.textContent, button.disabled], [false, "미리 받기", false]);
+  const asked = [];
+  context.appConfirm = async (text) => { asked.push(text); return true; };
+  await button.onclick();
+  assert.deepEqual(sent, [{ url: "/api/remote_support", csrf: "test", confirmed: true, action: "jetson-model-ahead", sha: "b", wanted: true }]);
+  assert.match(asked[0], /Springbok.*그대로[\s\S]*766 MB[\s\S]*LTE[\s\S]*P에서/);
+  const rows = (...list) => { context.updateJetsonPanel(answer({ ahead: list[0], work: list[1] })); return ahead(); };
+  assert.deepEqual(rows([{ sha: "b", failed: "", here: false }]), [["Springbok", "차례를 기다리는 중", "", "빼기"]]);
+  assert.deepEqual(rows([{ sha: "b", failed: "", here: true }]), [["Springbok", "내려받음 · 젯슨이 연결되고 P일 때 만듭니다", "", "빼기"]]);
+  assert.deepEqual(rows([{ sha: "b", failed: "" }], { sha: "b", stage: "download", fraction: 0.43 }), [["Springbok", "내려받는 중 43%", "is-running", "빼기"]]);
+  assert.deepEqual(rows([{ sha: "b", failed: "disk" }]), [["Springbok", "'젯슨 저장 공간' 단계에서 실패", "is-failed", "다시", "빼기"]]);
+  pick("b");
+  assert.equal(button.hidden, false);   // failed: may be asked for again
+  rows([{ sha: "b", failed: "" }]);
+  pick("b");
+  assert.equal(button.hidden, true);
+  await el("jetsonModelsAhead").rows[0].rows[1].onclick();
+  assert.deepEqual([sent.at(-1).sha, sent.at(-1).wanted, asked.length], ["b", false, 1]);   // dropping it asks nothing
+  // One that is chosen has its state on the card.
+  context.updateJetsonPanel(answer({ pending: "b", ahead: [{ sha: "b", failed: "" }] }));
+  assert.deepEqual(ahead(), []);
+});
+
+test("a model that is there already, or that no server has, is not offered ahead", () => {
+  const { context, el, pick } = panel();
+  context.updateJetsonPanel(answer({ cached: ["a", "b"], approved: "a" }));
+  pick("b");
+  assert.equal(el("btnJetsonModelAhead").hidden, true);
+  assert.equal(el("btnJetsonModelApply").hidden, false);
+  pick("c");
+  assert.equal(el("btnJetsonModelAhead").hidden, true);
+});
+
 test("a failed request keeps the name but no old state", async () => {
   const { context, card, el } = panel();
   context.syncJetsonPanel(true, { ...status, jetson: { active: "N16 Nav" } });
@@ -164,6 +219,74 @@ test("the connection row lists the facts, and hides them when the link is gone",
   assert.deepEqual({ ...facts() }, { 연결: "연결 안 됨", SSH: "등록되지 않음" });
   assert.equal(el("jetsonLinkSub").textContent, "연결 안 됨");
   assert.equal(el("btnJetsonLinkCheck").disabled, true);
+});
+
+test("a sleeping Jetson is no lost one and can be woken", async () => {
+  const { context, card, el, facts, sent } = panel();
+  const nap = { minutes: 10, asleep: true, why: null };
+  context.syncJetsonPanel(true, { jetlink: { label: "jetSON", state: "waiting", severity: "unknown", asleep: true } });
+  context.updateJetsonPanel(answer({ compatible: false }, { state: "waiting" }, { nap }));
+  assert.deepEqual([card().state, card().detail], ["절전 중", "차 잠금을 풀거나 문을 열거나 시동을 걸면 깨어납니다."]);
+  assert.equal(el("jetsonLinkSub").textContent, "절전 중");
+  assert.equal(el("jetsonModelChange").hidden, true);
+  const button = el("btnJetsonModelApply");
+  assert.deepEqual([button.hidden, button.textContent, button.disabled], [false, "깨우기", false]);
+  await button.onclick();
+  assert.deepEqual(sent, [{ url: "/api/remote_support", csrf: "test", confirmed: true, action: "jetson-wake" }]);
+  el("btnJetsonLink").onclick();
+  assert.equal(facts()["절전"], "절전 중");
+  const said = (why, minutes = 10) => { context.updateJetsonPanel(answer({}, {}, { nap: { minutes, asleep: false, why } })); return facts()["절전"]; };
+  assert.equal(said(null), "시동을 끄고 10분 뒤");
+  assert.equal(said("panel"), "계기판을 쓰는 중이라 미룸");
+  assert.match(said("firmware"), /펌웨어/);
+  assert.match(said("stuck"), /잠들지 못해 껐음/);
+  assert.equal(said("error"), "잠들지 못해서 다시 시도하는 중");
+  assert.equal(said(null, 0), undefined);
+  assert.equal(card().state.includes("절전"), false);
+});
+
+test("a sleeping Jetson can be asked for a model right away", async () => {
+  const { context, card, el, facts, pick, options, sent } = panel();
+  const nap = { minutes: 10, asleep: true, why: null, errand: false }, gone = { ready: null, loaded: null };
+  const show = (s = {}, more = {}) => { context.updateJetsonPanel(answer({ ...gone, ...s }, { state: "waiting" }, { nap: { ...nap, ...more } })); return card(); };
+  let asked = "";
+  context.appConfirm = async (words) => { asked = words; return true; };
+  context.syncJetsonPanel(true, { jetlink: { label: "jetSON", state: "waiting", severity: "unknown", asleep: true } });
+  assert.deepEqual([show().name, card().state, card().apply, el("jetsonModelChange").hidden], ["N16 Nav", "절전 중", "깨우기", false]);
+  assert.equal(options().length, 4);
+
+  pick("b");
+  assert.deepEqual([card().apply, el("btnJetsonModelAhead").hidden, card().detail], ["적용", false, strings.jetson_model_asleep_work]);
+  await el("btnJetsonModelAhead").onclick();
+  assert.ok(asked.endsWith(strings.jetson_model_asleep_work));
+  pick("b");
+  await el("btnJetsonModelApply").onclick();
+  assert.match(asked, /Springbok/);
+  assert.ok(asked.includes(strings.jetson_model_asleep_work) && !asked.includes(strings.jetson_model_confirm_when));
+  assert.deepEqual(sent.map(({ action, sha }) => [action, sha]), [["jetson-model-ahead", "b"], ["jetson-model", "b"]]);
+
+  assert.deepEqual([show({ pending: "b" }).name, card().state, card().tone, card().apply, card().cancel], ["Springbok", "깨우는 중", "running", "", "바꾸기 취소"]);
+  assert.match(show({ pending: "b", work: { sha: "b", stage: "download", fraction: 0.5 } }).state, /50%/);  // still downloading
+  assert.equal(el("btnJetsonModelWake").hidden, true);
+  vm.runInContext("var real = Date.now; Date.now = () => real() + 20000", context);  // An hour without progress, say: it does not wake for that again.
+  assert.deepEqual([show({ pending: "b" }).state, card().cancel, el("btnJetsonModelWake").hidden, el("btnJetsonModelWake").textContent], ["절전 중", "바꾸기 취소", false, "깨우기"]);
+  // Its download has been standing still for an hour, but the comma still tries.
+  assert.equal(show({ pending: "b", work: { sha: "b", stage: "download", fraction: .4 } }).cancel, "바꾸기 취소");
+  assert.equal(el("btnJetsonModelWake").hidden, false);
+  await el("btnJetsonModelWake").onclick();
+  assert.deepEqual(sent.pop().action, "jetson-wake");
+  vm.runInContext("Date.now = real", context);
+  assert.deepEqual([show({ failed: "b", failure: "build" }).state, card().apply, card().cancel, el("btnJetsonModelWake").hidden], ["준비 실패", "다시 시도", "실패 기록 지우기", false]);
+  await el("btnJetsonModelApply").onclick();
+  assert.deepEqual([sent.at(-1).action, sent.at(-1).sha], ["jetson-model", "b"]);
+  show();
+  await el("btnJetsonModelApply").onclick();
+  assert.equal(sent.at(-1).action, "jetson-wake");
+
+  el("btnJetsonLink").onclick();
+  context.updateJetsonPanel(answer({}, {}, { nap: { ...nap, asleep: false, errand: true } }));
+  assert.equal(facts()["절전"], "하던 일이 끝나면 다시 잠");
+  assert.equal(card().state, "준비 완료");
 });
 
 test("a comma that never saw a Jetson has no connection row", () => {

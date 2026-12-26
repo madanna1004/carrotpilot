@@ -12,14 +12,14 @@ from urllib.parse import urlsplit
 
 import psutil
 from aiohttp import web
-from openpilot.common import jetson_models
-from openpilot.selfdrive.carrot.server.services import road_map
+from openpilot.common import jetson_models, jetson_nap
+from openpilot.selfdrive.carrot.server.services import jetson_temperature, road_map
 
 ROOT = Path(__file__).resolve().parents[5]
 HELPER = ROOT / 'tools/jetlink/remote_support.py'
 NETWORKS = tuple(ipaddress.ip_network(value) for value in ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 TAILNETS = (ipaddress.ip_network('100.64.0.0/10'), ipaddress.ip_network('fd7a:115c:a1e0::/48'))
-JETSON_ACTIONS = {'jetson-check', 'jetson-settings', 'jetson-model'}
+JETSON_ACTIONS = {'jetson-check', 'jetson-settings', 'jetson-model', 'jetson-model-ahead', 'jetson-wake'}
 ACTIONS = {'install', 'login', 'switch-account', 'network-on', 'network-off',
            'key-preview', 'add-key', 'remove-key'} | JETSON_ACTIONS
 STATE_KEY = 'hl_remote_support'
@@ -36,6 +36,8 @@ def _direct_tailnet(peer, local, port):
 
 
 def validate_request(request, mutate=False, *, jetson=False):
+  if request.get('carrot_remote_session'):  # The gate has checked the login, the address and the origin (remote_gate.py).
+    return False
   try:
     peer = ipaddress.ip_address(request.remote)
     address, port = request.transport.get_extra_info('sockname')[:2]
@@ -110,6 +112,8 @@ class SupportState:
       self.login_url = ''
       self.login_deadline = 0.
     try:
+      if action == 'jetson-check':
+        await asyncio.to_thread(jetson_nap.rouse)
       result = await self.runner(action, body)
       if action in ('login', 'switch-account'):
         self.login_url = result.get('network', {}).get('auth_url', '')
@@ -149,11 +153,13 @@ async def get_jetson(request):
   try:
     async with state.status_lock:
       value = await state.runner('jetson-status', {})
+    await jetson_temperature.fill(value.get('jetlink'), wait=2.)
     operation = state.operation
     if tailnet and operation.get('action') not in JETSON_ACTIONS:
       operation = {'state': 'running' if operation.get('state') == 'running' else 'idle'}
     return response({**value, 'csrf': state.jetson_csrf if tailnet else state.csrf, 'operation': operation, 'ssh': state.jetson,
-                     'selection': jetson_models.web_status(), 'road_map_missing': road_map.missing()})
+                     'selection': jetson_models.web_status(), 'road_map_missing': road_map.missing(),
+                     'nap': await asyncio.to_thread(jetson_nap.web_status)})
   except Exception as error:
     return response({'ok': False, 'error': str(error)}, 503)
 
@@ -188,6 +194,11 @@ async def action(request):
       return response({'ok': False, 'error': str(error)}, 400)
   if body.pop('confirmed', False) is not True:
     raise web.HTTPBadRequest(text='Explicit confirmation is required.')
+  if name == 'jetson-wake':
+    if body:
+      raise web.HTTPBadRequest(text='Invalid operation.')
+    jetson_nap.wake()
+    return response({'ok': True}, 202)
   if name == 'jetson-model':
     # Only the unprivileged queue is writable here. No sudo, URLs or USB operations.
     if set(body) != {'sha'}:
@@ -202,6 +213,18 @@ async def action(request):
       raise web.HTTPBadRequest(text='Unknown Jetson model.') from None
     except OSError:
       return response({'ok': False, 'error': '젯슨 모델 선택을 저장할 수 없습니다.'}, 503)
+  if name == 'jetson-model-ahead':
+    if set(body) != {'sha', 'wanted'} or type(body['wanted']) is not bool or not isinstance(body['sha'], str):
+      raise web.HTTPBadRequest(text='Expected a Jetson model hash and whether it is wanted.')
+    if body['wanted'] and not jetson_models.obtainable(body['sha']):
+      return response({'ok': False, 'error': '이 콤마에서 받을 수 있는 서버가 없는 모델입니다.'}, 409)
+    try:
+      await asyncio.to_thread(jetson_models.set_ahead, body['sha'], '' if body['wanted'] else None)
+      return response({'ok': True, 'selection': jetson_models.web_status()}, 202)
+    except ValueError:
+      raise web.HTTPBadRequest(text='Unknown Jetson model.') from None
+    except OSError:
+      return response({'ok': False, 'error': '젯슨 모델 목록을 저장할 수 없습니다.'}, 503)
   state.operation = {'state': 'running', 'action': name}
   state.task = asyncio.create_task(state.run(name, body))
   return response({'ok': True, 'operation': state.operation}, 202)

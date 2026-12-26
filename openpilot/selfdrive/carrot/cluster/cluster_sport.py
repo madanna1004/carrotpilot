@@ -1,0 +1,566 @@
+"""HUD layout 3's sport screen: a full-throttle start and its times, pure logic (no raylib).
+
+Standing in D, both pedals down arm it: the screen comes up and waits, and the moment the brake is let go the clock
+runs. Flooring the accelerator from a standstill without the brake brings it up as well, timed from that press. Either
+way the start is the same moment: the accelerator is down and the brake is not. The clock stops at 100 km/h and keeps
+the 0-60 on the way. Lifting off or braking before that ends the run, with 0-60 as its result if it got there. Ten
+seconds after a run the driving layout is back; engaging openpilot brings it back at once, as do P, R and N, and a
+critical alert covers this screen with it.
+
+The screen (user, 2026-12-26, after some twenty drafts): the speed large and slanted in the middle, a round g meter on
+the left, the time on the right, the gear by the speed, and along the panel's bottom edge the engine's speed as light that
+runs in from both ends. The turn pill stays; the arrival does not. Nothing moves when a digit changes: every figure has
+its own place, and only another digit more moves what stands by the speed.
+
+Accuracy. The panel draws 30 frames a second and a Jetson gets the car 20 times a second, so nothing is timed by
+frames: every time comes from carState's own stamp on the comma's clock, and a speed is crossed where the line between
+the two readings around it crosses. A pedal has no such line; its moment is the middle between the two readings, at
+most half their distance off: 25 ms at 20 a second. At ClusterHudFps 5, or when readings go missing just then, it is
+more, and the result says how much.
+
+Speed. The goals are the cluster's 60 and 100 (user, 2026-12-26), the number this layout shows: on the Traverse 100 there
+is 95 by the wheels, which agree with GPS. The g go by the wheels. Spinning ones do not count for either: in the one
+full-throttle start on record (00000312--24, 2026-12-17) the front ones spun, at 45.7 s the mean of all four said
+56.7 km/h, the rear axle 48.8, and carState.aEgo peaked at 10.2 m/s2 where the car did about 4.
+"""
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, replace
+
+try:
+  import cluster_layout2 as L2
+  import cluster_layout3 as L3
+  import cluster_reverse as RV
+  from cluster_models import ClusterUiState, HudLaunchCar, HudLaunchInput
+except ModuleNotFoundError:
+  from openpilot.selfdrive.carrot.cluster import cluster_layout2 as L2
+  from openpilot.selfdrive.carrot.cluster import cluster_layout3 as L3
+  from openpilot.selfdrive.carrot.cluster import cluster_reverse as RV
+  from openpilot.selfdrive.carrot.cluster.cluster_models import ClusterUiState, HudLaunchCar, HudLaunchInput
+
+Color = tuple[int, int, int, int]
+G = 9.80665
+KPH = 1.0 / 3.6
+MPH = 1.609344 / 3.6
+
+# --- the car's readings ------------------------------------------------------------------------------------------------
+# carState.gas at rest and on the floor. With a comma pedal it is that board's reading: on the Traverse 12.8 and 323.4
+# (logs of Dec 2026); on the Bolts' at rest 4, and along the ECM's own 0..254 about 230 on the floor.
+GAS_SPAN = {**dict.fromkeys(("gm", "hyundai", "ford", "rivian", "tesla", "toyota", "volkswagen"), (0.0, 1.0)),
+            "chrysler": (0.0, 100.0)}
+HYUNDAI_HYBRID, HYUNDAI_CANFD = 1 << 10, 1 << 13     # HyundaiFlags
+GAS_SPAN_CANFD_HYBRID = (0.0, 0.25)                  # scaled twice: by its DBC, and as the 10 bits it comes in
+PEDAL_SPAN = {"CHEVROLET_TRAVERSE": (12.84, 323.4)}
+PEDAL_SPAN_GM = (4.0, 230.0)
+
+
+def hyundai_canfd(car: HudLaunchCar) -> bool:
+  return car.brand == "hyundai" and bool(car.flags & HYUNDAI_CANFD)
+
+
+def gas_fraction(gas: float | None, pressed: bool, car: HudLaunchCar) -> float | None:
+  """How far the foot is down; None where the car does not tell: its unit is not known here (a Honda's, a Subaru's), or it
+  only says that the pedal is down (most Toyotas, Hyundai's CAN FD engines)."""
+  span = GAS_SPAN.get(car.brand)
+  if car.brand == "gm" and car.pedal_board:
+    span = PEDAL_SPAN.get(car.model, PEDAL_SPAN_GM)
+  elif hyundai_canfd(car) and car.flags & HYUNDAI_HYBRID:
+    span = GAS_SPAN_CANFD_HYBRID
+  if gas is None or not math.isfinite(gas) or span is None or (pressed and gas <= 0.0):
+    return None
+  return max(0.0, min(1.0, (gas - span[0]) / (span[1] - span[0])))
+
+
+def brake_down(car_state, car: HudLaunchCar) -> bool:
+  """With both pedals down a Hyundai or Kia (CAN) reports the accelerator alone (TCS13 DriverOverride 1, in the Elantra's
+  logs); its brake lamp still tells the brake. The hold lights it too, and with CAN FD carState lights it whenever the car
+  slows down."""
+  masked = car.brand == "hyundai" and not hyundai_canfd(car) and car_state.gasPressed
+  return bool(car_state.brakePressed) or (masked and bool(car_state.brakeLights) and not car_state.brakeHoldActive)
+
+
+def gear_of(car_state, car: HudLaunchCar) -> tuple[int, int]:
+  """The gear it is in and the one it was told to go to; 0 where the car does not tell."""
+  if car.single_speed:
+    return 0, 0
+  gear = getattr(car_state, "transmissionGear", None)
+  if gear is not None and gear.valid and gear.engaged:
+    return gear.engaged, gear.commanded
+  step = int(getattr(car_state, "gearStep", 0))
+  return (step, 0) if 1 <= step <= 10 else (0, 0)
+
+
+def ground_speed(wheels: tuple[float, float, float, float], mean: float) -> float:
+  """The slower axle's speed (fl, fr, rl, rr), also while it stands and the other one spins; the car's mean only when no
+  wheel reports."""
+  return min(wheels[0] + wheels[1], wheels[2] + wheels[3]) * 0.5 if any(wheels) else mean
+
+
+def lateral_g(pose, speed: float) -> float | None:
+  """From livePose's turn rate, which is about the axis down through the car: + turning right. In the Traverse's logs it
+  follows the steered path (correlation 0.994) with less noise than the accelerometer; its carState.yawRate stays 0."""
+  rate = getattr(pose, "angularVelocityDevice", None)
+  if rate is None or not rate.valid or not math.isfinite(rate.z):
+    return None
+  return rate.z * speed / G
+
+
+SLIP = 1.03               # the driven wheels run this much ahead when the car pulls hard without spinning them
+
+
+def cluster_speed(cluster: float, filtered: float, ground: float) -> float:
+  """What the cluster reads (carState.vEgoCluster, made from vEgo, the mean of the wheels), less what a spin adds."""
+  if cluster <= 0.0 or filtered <= 0.0:
+    return ground
+  return min(cluster, ground * SLIP * cluster / filtered)
+
+
+def launch_input(car_state, t_s: float, car: HudLaunchCar, pose=None, op_engaged: bool = False) -> HudLaunchInput | None:
+  """From a carState and the time it was stamped; pose is the livePose at hand."""
+  try:
+    wheels = car_state.wheelSpeeds
+    speed = ground_speed((wheels.fl, wheels.fr, wheels.rl, wheels.rr), car_state.vEgoRaw)
+    cluster = cluster_speed(car_state.vEgoCluster, car_state.vEgo, speed)
+    if not math.isfinite(speed) or not math.isfinite(t_s) or not math.isfinite(cluster):
+      return None
+    gas_on = bool(car_state.gasPressed)
+    return HudLaunchInput(t_s, max(0.0, speed), bool(car_state.standstill), gas_on, brake_down(car_state, car),
+                          gas_fraction(car_state.gas, gas_on, car), lateral_g(pose, speed), *gear_of(car_state, car),
+                          op_engaged, max(0.0, cluster))
+  except (AttributeError, TypeError, ValueError):
+    return None
+
+
+# --- a run -------------------------------------------------------------------------------------------------------------
+OFF, READY, RUN, DONE, STOPPED = "off", "ready", "run", "done", "stopped"
+READY_HOLD_S = 0.28       # both pedals about 0.3 s: a foot going from one to the other may touch both
+READY_KEEP_S = 1.5        # and the screen waits this long for a foot that let go
+# Of the 90 times the Traverse pulled away in its logs since it has a comma pedal, half took 0.14 of it or less and the
+# hardest everyday one 0.40. The full-throttle one passed 0.5 1.3 s after its first touch.
+HARD_GAS = 0.5
+# Where the car does not say how far the pedal is down, how hard it pulls away does: over PULL_S the full-throttle start
+# did 6.7 m/s2, of the 84 everyday ones on record (Traverse, Malibu, Bolt) one 3.8 and the others 2.7 at most. More than
+# PULL_MAX is no car: as card starts, a car on the move reads 0 km/h once and its speed the next moment. From a stop the
+# wheels' own first reading may be PULL_STEP.
+PULL_S, PULL_MPS2, PULL_MAX, PULL_STEP = 0.5, 3.0, 12.0, 1.0
+HARD_WITHIN_S = 3.0
+ROLL_S, ROLL_MPS = 1.0, 3.0 * KPH   # the car may creep this much between the brake and the accelerator
+LIFT_S = 0.7              # off the accelerator this long ends a run
+MAX_RUN_S = 40.0
+NO_MOVE_S = 5.0           # down, and the car does not go (the parking brake)
+RESULT_S = 10.0           # a run that ended stays up this long, whatever came of it (user)
+STALE_S = 0.6             # without the car's data
+EDGE_S = 0.1              # how long a pedal was held counts at most this much of the gap it changed in
+OFF_SHOWN_S = 0.06        # a start less certain than this is shown with the result
+
+
+@dataclass(frozen=True)
+class Goals:
+  first: float              # m/s
+  final: float
+  first_text: str
+  final_text: str
+
+
+# Half a unit less: from there the number on the screen reads it (cluster_layout3.display_speed rounds).
+METRIC = Goals(59.5 * KPH, 99.5 * KPH, "60", "100")
+IMPERIAL = Goals(29.5 * MPH, 59.5 * MPH, "30", "60")
+
+
+@dataclass(frozen=True)
+class Record:
+  first_s: float | None = None
+  final_s: float | None = None
+  off_s: float = 0.0              # how far off the start may be
+
+
+class LaunchTimer:
+  """Follows the pedals and the speed, one carState at a time."""
+
+  def __init__(self) -> None:
+    self.phase = OFF
+    self.record = Record()          # of the run now shown
+    self.stopped_s = 0.0            # a run without one: how long it went
+    self._prev: HudLaunchInput | None = None
+    self._seen = -1e9               # when a new reading last came, on this screen's clock
+    self._stood = -1e9
+    self._both: float | None = None
+    self._ready = -1e9
+    self._start: float | None = None      # of a run, shown or not yet
+    self._start_here = 0.0                # the same moment on this screen's clock
+    self._lifted: float | None = None
+    self._hidden = Record()               # of a start that may still turn into a run
+    self._speeds: deque[tuple[float, float]] = deque()    # and its speeds over the last PULL_S
+    self._until = 0.0
+    self._goals = METRIC
+
+  def elapsed(self, now: float) -> float:
+    return max(0.0, now - self._start_here) if self.phase == RUN else 0.0
+
+  def _clear(self) -> None:
+    self.phase = OFF
+    self._both = self._start = self._prev = None
+
+  @property
+  def start(self) -> float | None:
+    """When the run began, or the start that may still turn into one."""
+    return self._start
+
+  def update(self, reading: HudLaunchInput | None, gear: str, now: float, goals: Goals = METRIC) -> None:
+    if goals is not self._goals:    # the units were changed: what was timed is not to these goals
+      self._goals = goals
+      self._clear()
+    if gear in ("P", "R", "N") or (reading is not None and reading.engaged):
+      self._clear()
+      return
+    prev = self._prev
+    if reading is None or (prev is not None and reading.t_s == prev.t_s):
+      if now - self._seen > STALE_S:
+        self._clear()
+    else:
+      self._seen = now
+      if prev is not None and not 0.0 < reading.t_s - prev.t_s <= STALE_S:
+        self._clear()               # a gap, or another clock: nothing across it can be timed
+        prev = None
+      if reading.standing:
+        self._stood = reading.t_s
+      if prev is not None:
+        self._step(prev, reading, gear, now)
+      self._prev = reading
+    if self.phase in (DONE, STOPPED) and now >= self._until:
+      self.phase = OFF
+
+  def _step(self, prev: HudLaunchInput, at: HudLaunchInput, gear: str, now: float) -> None:
+    moment = (prev.t_s + at.t_s) * 0.5          # of a pedal that changed between the two
+    since, until = max(moment, at.t_s - EDGE_S), min(moment, prev.t_s + EDGE_S)   # for how long it was held
+    both = at.gas_on and at.brake_on and at.standing and gear == "D"
+    if both and self._both is None:
+      self._both = since
+    if self._both is not None and (at.t_s if both else until) - self._both >= READY_HOLD_S:
+      self.phase, self._start, self._ready = READY, None, at.t_s
+    if not both:
+      self._both = None
+
+    if self.phase == RUN:
+      if not at.gas_on and self._lifted is None:
+        self._lifted = since
+      if self._lifted is not None and (until if at.gas_on else at.t_s) - self._lifted > LIFT_S + 1e-6:
+        self.record = self._measure(prev, at, self.record)   # it may still have rolled past a goal
+        self._end(at, now)
+      elif at.gas_on:
+        self._lifted = None
+
+    go = at.gas_on and not at.brake_on
+    if (go and not (prev.gas_on and not prev.brake_on) and self.phase != RUN and gear == "D" and
+        (prev.standing or (at.t_s - self._stood <= ROLL_S and at.speed_mps <= ROLL_MPS))):
+      self._start, self._start_here = moment, now - (at.t_s - moment)
+      self._speeds.clear()
+      self._lifted = None
+      run = Record(off_s=at.t_s - moment)
+      if self.phase == READY:
+        self.phase = RUN
+    elif self._start is None:
+      if self.phase == READY and at.t_s - self._ready > READY_KEEP_S:
+        self.phase = OFF
+      return
+    else:
+      run = self.record if self.phase == RUN else self._hidden
+    run = self._measure(prev, at, run)
+    ran = at.t_s - self._start
+    if self.phase != RUN:
+      if not go or ran > HARD_WITHIN_S:   # an everyday start
+        self._start = None
+        return
+      self._hidden = run
+      if not self._hard(at):
+        return
+      self.phase = RUN
+    self.record = run
+    if run.final_s is not None or at.brake_on or ran > MAX_RUN_S or (ran > NO_MOVE_S and at.speed_mps < 1.0 * KPH):
+      self._end(at, now)
+
+  def _hard(self, at: HudLaunchInput) -> bool:
+    if at.gas is not None:
+      return at.gas > HARD_GAS
+    line = self._speeds
+    if line and at.speed_mps - line[-1][1] > PULL_STEP + PULL_MAX * (at.t_s - line[-1][0]):
+      self._start = None
+      return False
+    line.append((at.t_s, at.speed_mps))
+    while at.t_s - line[0][0] > PULL_S and at.t_s - line[1][0] >= PULL_S:
+      line.popleft()
+    took = at.t_s - line[0][0]
+    return took >= PULL_S - 1e-6 and PULL_MPS2 <= (at.speed_mps - line[0][1]) / took
+
+  def _measure(self, prev: HudLaunchInput, at: HudLaunchInput, run: Record) -> Record:
+    """The run after the next reading: when it passed a goal on the way to it."""
+    was, now = (r.speed_mps if r.cluster_mps is None else r.cluster_mps for r in (prev, at))
+    def passed(goal: float, before: float | None) -> float | None:
+      if before is not None or not was < goal <= now:
+        return before
+      share = (goal - was) / (now - was)
+      return prev.t_s + (at.t_s - prev.t_s) * share - self._start
+    return replace(run, first_s=passed(self._goals.first, run.first_s), final_s=passed(self._goals.final, run.final_s))
+
+  def _end(self, at: HudLaunchInput, now: float) -> None:
+    self.phase, self._until = STOPPED if self.record.first_s is None else DONE, now + RESULT_S
+    self.stopped_s = at.t_s - self._start
+    self._start = None
+
+
+# --- the screen --------------------------------------------------------------------------------------------------------
+# All in panel px (1920 x 480). Sizes are the em of the slanted figures (cluster_sport_draw), whose capitals and digits
+# are CAP of it tall.
+SPORT_S = 0.3
+CRITICAL = 2                # selfdriveState.alertStatus
+CAP = 0.7272
+
+MID_CY = L3.PANEL_H * 0.5 + 16.0   # a little low, away from the turn pill (user)
+SPEED_CX, SPEED_SIZE = L3.DESIGN_W * 0.5, 264.0
+SPEED_GAP = 12.0            # under the turn pill's tab or an alert banner, which push the speed down
+SPEED_FLOOR = 456.0         # and it gets smaller rather than lower than this
+SIDE_GAP = 12.0             # from the speed to its unit and the gear, which belong to it (user)
+UNIT_DX, UNIT_DY, UNIT_SIZE = 5.0, -80.0, 28.0
+GEAR_DY, GEAR_SIZE = 73.0, 64.0
+HINT_CY, HINT_GAP, HINT_LAST, HINT_SIZE = MID_CY + 168.0, 32.0, 440.0, 28.0
+
+G_CX, G_R, G_FULL = 182.0, 92.0, 0.6     # g at the rim
+G_TRAIL_S = 0.7
+G_X = G_CX + G_R + 36.0
+G_CY, G_SIZE = MID_CY - 10.0, 66.0
+G_UNIT_CY, G_UNIT_SIZE = MID_CY + 1.0, 28.0
+G_PEAK_CY, G_PEAK_SIZE = MID_CY + 43.0, 26.0
+G_READING_S, G_FOLLOW_S = 0.1, 0.05      # the speed's steps smoothed out, then the frames between two readings
+G_TEXT_S = 0.1                           # the figure changes this often at most
+
+TIME_RIGHT = L3.CLOCK_RIGHT
+GOAL_CY, GOAL_SIZE = MID_CY - 76.0, 28.0
+TIME_CY, TIME_SIZE = MID_CY - 8.0, 96.0
+FIRST_CY, FIRST_SIZE = MID_CY + 58.0, 26.0
+WAITING: Color = (255, 255, 255, 120)
+REACHED: Color = L3.SIGNAL_GREEN         # the time from the moment the last goal is passed
+
+# the light: dark under the first rpm, met in the middle and red at the second. The driving layout's shift light starts
+# at 4000 (L3.SHIFT_RPMS); floored, the Traverse was told to leave 1st at 6085 rpm and peaked at 6560.
+REV_RPMS, REV_RPMS_DIESEL = (2500.0, L3.SHIFT_RPMS[-1]), (1900.0, L3.SHIFT_RPMS_DIESEL[-1])
+REV_FADE_RPM = 120.0
+REV_FOLLOW_S, REV_FADE_S = 0.08, 0.13
+REV_RED, REV_RED_W = 0.80, 0.07          # turns red here on its way in
+REV_BLINK_S, REV_BLINK_LOW = 0.12, 0.38
+READY_PULSE_S = 1.85
+# "shift now": at the light's end, or once the transmission itself was told to go up and the engine is within this of it
+SHIFT_SOON_RPM = 1000.0
+SHIFT_SETTLE_S = 0.45                    # not right after a change, while the engine's speed still falls
+SHIFT_FADE_S = 0.06
+TOP_GEAR = 9                # a guess goes no further: a 10-speed says itself when it goes there
+GEAR_IN_S, BURST_S = 0.2, 0.55           # a new gear slides in, and light runs outwards when it is a higher one
+
+ARROW, HINT, PEAK, UNSURE = " → ", "브레이크를 떼면 시작", "최대 ", "초"
+CODEPOINTS = frozenset(map(ord, "".join((ARROW, HINT, PEAK, UNSURE, "±"))))
+
+
+@dataclass(frozen=True)
+class SportView:
+  progress: float = 0.0            # 0 the driving layout, 1 this screen
+  phase: str = OFF
+  goal: str = ""                   # over the time: 0 to what
+  time: str = ""
+  reached: bool = False            # the last goal
+  first: str = ""                  # under it: the first goal's time on the way to the last, how far off the start may be
+  g: tuple[float, float] = (0.0, 0.0)    # where the dot stands: right, down; 1 is the rim
+  trail: tuple[tuple[float, float, float], ...] = ()   # where it was (the same) and how old that is, 0 to 1
+  g_text: str = "0.00"
+  g_peak: str = ""
+  lever: str = ""
+  gear: str = ""
+  gear_in: float = 1.0
+  next_gear: str = ""
+  shift: float = 0.0               # how much of next_gear shows
+  rev: float = 0.0                 # how far the light has run in
+  rev_alpha: float = 0.0
+  rev_full: bool = False
+  pulse: float = 1.0               # of the blinking light
+  ready: float = 0.0               # the light at both ends that waits with the driver
+  burst: float = 1.0               # 0 to 1 of a change up
+
+  @property
+  def driving(self) -> float:
+    return RV.driving_share(self.progress)
+
+  @property
+  def alpha(self) -> float:
+    return RV.screen_share(self.progress)
+
+
+def seconds_text(seconds: float) -> str:
+  """Cut to hundredths, not rounded: a running clock never shows one it has not reached."""
+  return f"{math.floor(max(0.0, seconds) * 100.0 + 1e-6) / 100.0:.2f}"
+
+
+def speed_place(nav: float, has_next: bool, alert: float, alert_h: float) -> tuple[float, float]:
+  """The speed's middle and how large it is (1: SPEED_SIZE): in its place, or as far down as the turn pill (nav:
+  how much of it shows) and an alert banner (likewise) need. It moves as they come and go."""
+  def share(bottom: float, shown: float) -> float:
+    return MID_CY - SPEED_SIZE * CAP * 0.5 + max(0.0, bottom + SPEED_GAP - (MID_CY - SPEED_SIZE * CAP * 0.5)) * shown
+  pill = L3.CONTENT_Y + L3.TBT_Y + L3.TBT_H + (L3.NEXT_TAB_H if has_next else 0.0)
+  top = max(share(pill, nav), share(L3.alert_top(L3.DESIGN_W, nav, has_next) + alert_h, alert))
+  scale = min(1.0, (SPEED_FLOOR - top) / (SPEED_SIZE * CAP))
+  return top + SPEED_SIZE * CAP * scale * 0.5, scale
+
+
+def hint_place(speed_cy: float, scale: float) -> float | None:
+  """Under the speed; nowhere when that is on the light."""
+  cy = max(HINT_CY, speed_cy + SPEED_SIZE * CAP * scale * 0.5 + HINT_GAP)
+  return cy if cy <= HINT_LAST else None
+
+
+def next_gear(gear: int, told: int, rpm: float | None, since_change: float, limits: tuple[float, float]) -> int:
+  """The gear to change up to now, or 0."""
+  if not gear or rpm is None or since_change <= SHIFT_SETTLE_S:
+    return 0
+  if told > gear:       # it may skip one
+    return told if rpm > limits[1] - SHIFT_SOON_RPM else 0
+  return gear + 1 if rpm >= limits[1] and gear < TOP_GEAR else 0
+
+
+class GMeter:
+  """The car's g as a ball on a plate: it rolls down when the car speeds up and left when it turns right."""
+
+  def __init__(self) -> None:
+    self._prev: HudLaunchInput | None = None
+    self._along = 0.0                     # speeding up +, from the timed speeds
+    self.at = (0.0, 0.0)                  # right, down
+    self.total = 0.0
+    self._trail: deque[tuple[float, float, float]] = deque()
+    self.text, self._text_at = "0.00", -1e9
+
+  def update(self, reading: HudLaunchInput | None, now: float, dt: float) -> None:
+    prev, self._prev = self._prev, reading
+    if reading is None or (prev is not None and not 0.0 <= reading.t_s - prev.t_s <= STALE_S):
+      self._along = 0.0
+    elif prev is not None and reading.t_s > prev.t_s:
+      gap = reading.t_s - prev.t_s
+      self._along += ((reading.speed_mps - prev.speed_mps) / gap / G - self._along) * (1.0 - math.exp(-gap / G_READING_S))
+    to = (-(reading.lateral_g or 0.0), self._along) if reading is not None else (0.0, 0.0)
+    self.at = tuple(RV.follow(at, end, dt, G_FOLLOW_S, 0.002) for at, end in zip(self.at, to, strict=True))
+    self.total = math.hypot(*self.at)
+    if now - self._text_at >= G_TEXT_S - 1e-6 or now < self._text_at:
+      self.text, self._text_at = f"{self.total:.2f}", now
+    self._trail.append((now, *self.place()))
+    while now - self._trail[0][0] > G_TRAIL_S or self._trail[0][0] > now:
+      self._trail.popleft()
+
+  def place(self) -> tuple[float, float]:
+    scale = 1.0 / max(G_FULL, math.hypot(*self.at))
+    return self.at[0] * scale, self.at[1] * scale
+
+  def trail(self, now: float) -> tuple[tuple[float, float, float], ...]:
+    return tuple((x, y, (now - t) / G_TRAIL_S) for t, x, y in self._trail)
+
+
+class SportAnimator:
+  def __init__(self) -> None:
+    self.timer = LaunchTimer()
+    self.meter = GMeter()
+    self._last: float | None = None
+    self._progress = 0.0
+    self._view = SportView()
+    self._start: float | None = None
+    self._running = False
+    self._run_peak = self._peak = 0.0     # the highest g since the start now followed, and of the run shown
+    self._rpm: float | None = None        # None on a car that never told it
+    self._rev_alpha = self._shift = 0.0
+    self._full_since: float | None = None
+    self._limits = REV_RPMS
+    self._gear, self._next = 0, 0
+    self._changed = self._up = -1e9       # when the gear last changed, and to a higher one
+
+  def update(self, state: ClusterUiState, now: float, is_metric: bool = True) -> SportView:
+    dt = 0.0 if self._last is None else min(L3.MAX_DT_S, max(0.0, now - self._last))
+    self._last = now
+    timer, goals, reading = self.timer, METRIC if is_metric else IMPERIAL, state.launch
+    timer.update(reading, RV.gear_slot(state), now, goals)
+    self.meter.update(reading, now, dt)
+    self._keep_peak(timer)
+    self._engine(state, reading, now, dt)
+    shown = timer.phase != OFF and (state.alert is None or state.alert.status < CRITICAL)
+    self._progress = L2.approach(self._progress, 1.0 if shown else 0.0, dt, SPORT_S)
+    if self._progress <= 0.0:
+      self._view = SportView()
+    elif timer.phase == OFF:              # going: what it last said, fading
+      self._view = replace(self._view, progress=self._progress)
+    else:
+      self._view = self._content(timer, state, now, goals)
+    return self._view
+
+  def _keep_peak(self, timer: LaunchTimer) -> None:
+    """From the start on, also before that brought the screen up; braking after the run is not its."""
+    running, self._running = self._running, timer.phase == RUN
+    reached = running and timer.phase == DONE and timer.record.final_s is not None   # the last goal, just now: still its
+    if timer.start is not None and timer.start != self._start:
+      self._run_peak = 0.0
+    self._start = timer.start
+    if self._start is not None or reached:
+      self._run_peak = max(self._run_peak, self.meter.total)
+    if self._running or reached:
+      self._peak = self._run_peak
+    elif timer.phase == READY:
+      self._peak = 0.0
+
+  def _engine(self, state: ClusterUiState, reading: HudLaunchInput | None, now: float, dt: float) -> None:
+    gear, told = (reading.gear, reading.gear_told) if reading is not None else (0, 0)
+    if gear != self._gear:
+      if gear and self._gear:
+        self._changed = now
+        if gear > self._gear:
+          self._up = now
+      self._gear = gear
+      self._shift = 0.0
+    info = state.vehicle_info
+    rpm = getattr(info, "engine_rpm", None)
+    if self._rpm is not None or rpm is not None:   # none any more: the engine stands (auto stop)
+      self._rpm = rpm if self._rpm is None else RV.follow(self._rpm, rpm or 0.0, dt, REV_FOLLOW_S, 5.0)
+    self._limits = limits = REV_RPMS_DIESEL if getattr(info, "diesel", False) else REV_RPMS
+    at = self._rpm or 0.0
+    self._rev_alpha = RV.follow(self._rev_alpha, 1.0 if at > limits[0] - REV_FADE_RPM else 0.0, dt, REV_FADE_S, 0.01)
+    if at < limits[1] - (L3.SHIFT_HYSTERESIS_RPM if self._full_since is not None else 0.0):
+      self._full_since = None
+    elif self._full_since is None:
+      self._full_since = now
+    wanted = next_gear(self._gear, told, self._rpm, now - self._changed, limits)
+    if wanted:
+      self._next = wanted
+    self._shift = RV.follow(self._shift, 1.0 if wanted else 0.0, dt, SHIFT_FADE_S, 0.02)
+
+  def _content(self, timer: LaunchTimer, state: ClusterUiState, now: float, goals: Goals) -> SportView:
+    phase, record, reached = timer.phase, timer.record, goals.final_text
+    seconds, first = 0.0, []
+    if phase == RUN:
+      seconds = timer.elapsed(now)
+    elif phase == STOPPED:
+      seconds = timer.stopped_s
+    elif phase == DONE:
+      if record.final_s is not None:
+        seconds = record.final_s
+      else:
+        seconds, reached = record.first_s, goals.first_text
+    if phase in (RUN, DONE) and record.first_s is not None and reached != goals.first_text:
+      first.append(f"0{ARROW}{goals.first_text}  {seconds_text(record.first_s)}")
+    if phase == DONE and record.off_s > OFF_SHOWN_S:
+      first.append(f"±{math.ceil(record.off_s * 10.0 - 1e-6) / 10.0:.1f}{UNSURE}")   # never less than it may be
+    lo, hi = self._limits
+    full = self._full_since is not None
+    lever = L2.gear_letter(state.gear_text)
+    return SportView(
+      self._progress, phase, f"0{ARROW}{reached}", seconds_text(seconds),
+      phase == DONE and record.final_s is not None, "  ".join(first),
+      self.meter.place(), self.meter.trail(now), self.meter.text,
+      f"{PEAK}{self._peak:.2f}" if self._peak > 0.05 else "",
+      lever if lever.isascii() and lever.isalpha() else "D", str(self._gear) if self._gear else "",
+      min(1.0, (now - self._changed) / GEAR_IN_S), str(self._next) if self._next else "", self._shift,
+      1.0 if full else max(0.0, min(1.0, ((self._rpm or 0.0) - lo) / (hi - lo))), self._rev_alpha, full,
+      1.0 if not full or int((now - self._full_since) / REV_BLINK_S) % 2 == 0 else REV_BLINK_LOW,
+      0.675 + 0.325 * math.sin(now / READY_PULSE_S * 2.0 * math.pi) if phase == READY else 0.0,
+      min(1.0, (now - self._up) / BURST_S))

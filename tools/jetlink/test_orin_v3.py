@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from openpilot.common import jetson_models as choices
-from openpilot.selfdrive.modeld.jetlink import contracts, mac, model, orin, orin_download
+from openpilot.selfdrive.modeld.jetlink import contracts, daemon, mac, model, orin, orin_download
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.navigation import map_client
 from jetlink import protocol as P
@@ -31,6 +31,9 @@ manager_allows_setup = choices.parked
 def isolated(tmp_path, monkeypatch):
   monkeypatch.setattr(choices, 'ROOT', tmp_path / 'choice')
   monkeypatch.setattr(choices, 'MIRROR', tmp_path / 'mirror')
+  monkeypatch.setattr(choices, 'FILES', tmp_path / 'cache')
+  monkeypatch.setattr(choices, 'WORK', tmp_path / 'work.json')
+  monkeypatch.setattr(orin.builder, 'has', lambda *_: False)  # What the server prepares itself. test_model_builder.py has the rest.
   monkeypatch.setattr(orin_download, 'CACHE', tmp_path / 'cache')
   monkeypatch.setattr(orin_download, 'mirror_url', lambda: None)
   monkeypatch.setattr(choices, 'parked', lambda: True)
@@ -86,6 +89,72 @@ def prepare(server, peer=PEER, connected=lambda: True):
   orin.prepare_orin(client, peer, connected, lambda *a: None)
   assert client.t is server
   return client
+
+
+def test_another_model_on_the_same_usb_session():
+  """What the Jetson still had to say about the model before is passed over, and none of its state is taken for the new one's."""
+  first, second = NAV[0], NAV[1]
+  choices.save('approved', {'id': '1' * 32, 'sha': first.sha256, 'contract': contracts.contract_id(first)})
+  server = Jetson(first)
+  client = prepare(server, {**PEER, 'loaded': first.sha256})
+  client.last_state = {'loaded': first.sha256}
+  left = [Message(P.Msg.ENGINE_RESP, 900, 0, memoryview(json.dumps({'state': 'need_upload', 'sha256': first.sha256}).encode())),
+          Message(P.Msg.INFER_RESP, 901, 0, memoryview(b'late')),
+          Message(P.Msg.PROGRESS, 902, 0, memoryview(b'{"stage": "build", "frac": 0.5}'))]
+  sent = []
+
+  class Same:
+    protocol_version = 3
+
+    def send_json(self, kind, seq, data):
+      if kind != P.Msg.HELLO_REQ:
+        return server.send_json(kind, seq, data)
+      sent.append(seq)
+      left.append(Message(P.Msg.HELLO_RESP, seq, 0, memoryview(json.dumps({**PEER, 'loaded': first.sha256}).encode())))
+
+    def send(self, *args, **kwargs):
+      return server.send(*args, **kwargs)
+
+    def recv(self, timeout=None):
+      return left.pop(0) if left else server.recv(timeout)
+  client.t = Same()
+  before = client.seq
+  peer = orin.start_over(client)
+  assert peer['loaded'] == first.sha256 and sent == [before + 1] and not left  # the server drops numbers it has seen
+  assert client.spec is None and client.last_state is None and client.orin_v3 is False
+  server.spec = second
+  choices.save('approved', {'id': '2' * 32, 'sha': second.sha256, 'contract': contracts.contract_id(second)})
+  orin.prepare_orin(client, peer, lambda: True, lambda *a: None)
+  assert client.spec.sha256 == second.sha256 and client.orin_v3 is True
+  client.t = Jetson(second)
+  client.t.send_json = lambda kind, seq, data: setattr(client.t, 'reply', Message(P.Msg.HELLO_RESP, seq, 0, memoryview(b'{"protocol": 3}')))
+  with pytest.raises(orin.LinkError):
+    orin.start_over(client)
+
+
+@pytest.mark.parametrize('state', ['need_upload', 'failed', 'ready', 'building'])
+@pytest.mark.parametrize('same', [False, True])
+def test_a_state_from_before_the_question_is_not_its_answer(state, same):
+  """The Jetson says how a build went when it is over, which may be just after HELLO: a new choice failed for it."""
+  first, second = NAV[0], NAV[1]
+  request = {'id': '3' * 32, 'sha': second.sha256}
+  choices.save('requested', request)
+  server = Jetson(second)
+  old = Message(P.Msg.ENGINE_RESP, 0, 0, memoryview(json.dumps({'state': state, 'sha256': (second if same else first).sha256}).encode()))
+  asked = server.send_json
+  late = []
+
+  def send_json(kind, seq, data):
+    asked(kind, seq, data)
+    if kind == P.Msg.ENGINE_REQ:
+      late.append(old)
+    elif not same:  # and once more after the answer
+      late.append(old)
+  server.send_json = send_json
+  server.recv = lambda timeout=None: late.pop(0) if late else server.reply
+  client = prepare(server, {**PEER, 'loaded': first.sha256})
+  assert client.spec.sha256 == second.sha256 and not late and len(server.requests) == 1
+  assert choices.read('approved')['sha'] == second.sha256 and choices.read('failed') is None
 
 
 def test_catalog_and_usb_only_capability():
@@ -258,9 +327,13 @@ def test_usb_upload_and_confirm_once(monkeypatch, tmp_path, delayed):
     monkeypatch.setattr(server, 'recv', lambda timeout=None: first.pop() if first else server.reply)
   choices.schedule(server.spec.sha256)
   monkeypatch.setattr(orin_download, 'model_file', lambda *args, **kwargs: small)
-  prepare(server)
+  stages = []
+  orin.prepare_orin(orin.OrinClient(server), PEER, lambda: True, lambda stage, *_: stages.append(stage))
   assert len(server.requests) == 1 and server.chunks == [(0, b'1234'), (4, b'567')]
   assert choices.read('approved')['sha'] == server.spec.sha256
+  # The Jetson may sleep while the comma has yet to get or check the file, not from the upload on until the model is ready.
+  own = [stage in daemon.ON_JETSON for stage in stages]
+  assert not own[stages.index('verify')] and all(own[stages.index('upload'):]) and stages[-1] == 'warmup'
 
 
 @pytest.mark.parametrize('why', ['error', 'cable', 'new choice'])
@@ -291,8 +364,9 @@ def test_model_is_not_downloaded_on_every_connection(monkeypatch, why):
   for _ in range(4):  # The daemon connects again after every failure.
     plugged[0] = True
     peer = orin.wait_for_choice(client, PEER, lambda: True, lambda *a: said.append(a[2]))
-    with pytest.raises(OSError if why == 'error' else mac.PreparationDeferred):
+    with pytest.raises(orin.DownloadFailed if why == 'error' else mac.PreparationDeferred) as raised:
       prepare(Jetson(NAV[0], missing=True), peer, lambda: plugged[0])
+    assert str(raised.value) == ('Download failed: OSError: no route' if why == 'error' else 'Jetson disconnected')
   gaps = [round(b - a) for a, b in zip(tries, tries[1:], strict=False)]
   assert gaps == ([300, 600, 1200] if why == 'error' else [0, 300, 600])
   assert said[0] == 'Download failed, trying again in 5 min'
@@ -381,6 +455,10 @@ def test_web_reports_resident_engine_without_claiming_inference(monkeypatch):
   assert choices.web_status()['loaded'] is None
   link['state'] = 'retrying'
   assert not choices.web_status()['compatible']
+  for state, stage, usable in (('waiting', 'nap', True), ('connecting', 'wake', True), ('waiting', 'usb-role', False)):
+    link.update(state=state, peer=None, preparation={'stage': stage})
+    s = choices.web_status()
+    assert s['compatible'] is usable and s['loaded'] is s['ready'] is s['active'] is s['stage'] is None
 
 
 def test_web_distinguishes_approval_from_active_and_clears_stale(monkeypatch):
@@ -397,15 +475,17 @@ def test_web_distinguishes_approval_from_active_and_clears_stale(monkeypatch):
 
 def test_web_lists_engines_held_by_the_connected_jetson(monkeypatch):
   sha, gone = NAV[0].sha256, next(k for k, m in choices.MODELS.items() if m['name'] == 'LS2 Nav L10B')
-  link = {'transport': 'usb', 'state': 'ready', 'sha256': sha, 'peer': dict(PEER, cached_models=[gone, 'f' * 64, None])}
+  link = {'transport': 'usb', 'state': 'ready', 'sha256': sha, 'peer': PEER}
   monkeypatch.setattr(choices.jetlink_status, '_snapshot', lambda: (0, {}, link, {}))
+  choices.set_held(orin.cached(dict(PEER, cached_models=[gone, 'f' * 64, None])))  # The daemon does this when it connects.
   assert choices.web_status()['cached'] == [gone, sha] and choices.obtainable(gone)
   assert [m['name'] for m in choices.MODELS.values() if m.get('unavailable')] == ['N16 KR v5', 'LS2 Nav L10B']
-  link['peer'] = dict(PEER, cached_models='broken')
-  assert choices.web_status()['cached'] == [sha]
-  assert not choices.obtainable(gone) and choices.obtainable(sha)
-  link['state'] = 'retrying'
-  assert choices.web_status()['cached'] == []
+  link['state'] = 'retrying'  # The one that was connected last still has it.
+  assert choices.web_status()['cached'] == [gone]
+  link['state'] = 'ready'
+  choices.set_held(orin.cached(dict(PEER, cached_models='broken')))
+  assert choices.web_status()['cached'] == [sha] and not choices.obtainable(gone)
+  assert all(choices.obtainable(m['sha']) for m in choices.MODELS.values() if not choices.missing(m))
 
 
 @pytest.mark.parametrize('fault', ['stale', 'nan', 'contract'])

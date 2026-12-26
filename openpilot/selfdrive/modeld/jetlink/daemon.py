@@ -1,4 +1,5 @@
 """USB gadget owner and Jetlink client, isolated from modeld's frame deadline."""
+import contextlib
 import fcntl
 import gc
 import json
@@ -21,15 +22,17 @@ from openpilot.selfdrive.modeld.jetlink.mobile import transport_mode, setup_gadg
 from openpilot.selfdrive.modeld.jetlink.mobile import initialize_management, activate_management, deactivate_management
 from openpilot.selfdrive.modeld.jetlink.contracts import model_name
 from openpilot.selfdrive.modeld.jetlink.host import HostLink, host_link
+from openpilot.selfdrive.modeld.jetlink.nap import Nap, come_back
 from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, check_loaded
 from openpilot.selfdrive.modeld.jetlink.startup import (CAPABILITY as BOOT_UPDATE_CAPABILITY, CONNECTION_GRACE,
                                                        RuntimeHandoff, initial_connection_wait, wait_for_boot_update)
 from openpilot.common import jetson_models
-from openpilot.selfdrive.modeld.jetlink.orin import OrinClient as JetlinkClient, needs_switch, prepare_orin, usb_hello, wait_for_choice
+from openpilot.selfdrive.modeld.jetlink.orin import OrinClient as JetlinkClient, cached, needs_switch, prepare_orin, start_over, usb_hello, wait_for_choice
 from jetlink.transport.base import LinkError, LinkTimeout
 from jetlink.transport.ffs import FfsTransport
 
 GADGET = '/sys/kernel/config/usb_gadget/jetlink'
+DRIVER = 'jetlink driver'  # name_driver()
 ROLE = Path('/sys/class/power_supply/usb/typec_mode')
 DATA_ROLE = Path('/sys/class/usbpd/usbpd0/current_dr')
 TRANSPORT_MODE = 'usb'
@@ -37,6 +40,11 @@ SESSION_MODE = 'usb'
 ACTIVE_UDC = None
 ACTIVE_HOST = None
 SESSION_DETACHED = False
+NAP = None
+SLEPT = False  # nothing was plugged out since the Jetson slept
+STATE = None  # what was published last, or 'building' while the Jetson works on a model
+CLEANUP_RETRY = 5.  # s
+SENSORS_KEPT = 10.  # s
 log = logging.getLogger('carrot.jetlink')
 sys.path.insert(0, str(VENDOR.parents[1] / 'tools/jetlink'))
 from hud_protocol import Publisher, HUD_CAPABILITY, HUD_MESSAGE
@@ -108,6 +116,9 @@ def publish_hud(client, publisher):
 
 def host_attached():
   global SESSION_DETACHED
+  if NAP is not None and NAP.asleep:
+    SESSION_DETACHED = SESSION_DETACHED or ACTIVE_UDC is not None
+    return False
   if TRANSPORT_MODE == 'host':
     # The comma's own data role says nothing here: the display alone also makes it a host.
     attached = host_link.find() is not None if ACTIVE_HOST is None else ACTIVE_HOST.present()
@@ -147,7 +158,32 @@ def _role_attached():
     return False
 
 
+ON_JETSON = ('upload', 'patch', 'parse', 'build', 'load', 'warmup')  # stages of a preparation that a nap must not cut
+
+
+def progress_of(peer):
+  """A preparation's progress once a second, but a new stage at once: the Jetson may sleep during one and not during the next."""
+  shown, at = None, 0.
+
+  def progress(stage, fraction, message, current_peer=peer):
+    nonlocal shown, at
+    if stage != shown or time.monotonic() - at >= 1:
+      publish('loading', peer=current_peer, preparation={'stage': stage, 'fraction': fraction, 'message': str(message)[:160]})
+      shown, at = stage, time.monotonic()
+  return progress
+
+
 def publish(status, spec=None, **extra):
+  global STATE
+  stage = (extra.get('preparation') or {}).get('stage')
+  # 'waiting' for the driver's choice: nothing is on its way into the Jetson, so nap.py has nothing to wait for either.
+  STATE = 'building' if status == 'loading' and stage in ON_JETSON else 'ready' if status == 'loading' and stage == 'waiting' else status
+  if NAP is not None and NAP.why:
+    extra['nap'] = NAP.why  # why the Jetson cannot sleep
+  if NAP is not None:
+    extra.update({name: True for name in ('driver', 'errand', 'busy') if getattr(NAP, name)})
+  if SLEPT:
+    extra['slept'] = True
   record = dict(state=status, updated=time.monotonic(), model=model_name(spec) if spec else 'App selection',
                 sha256=spec.sha256 if spec else None,
                 transport=SESSION_MODE if TRANSPORT_MODE == 'auto' else TRANSPORT_MODE,
@@ -222,6 +258,18 @@ class CarrotTransport(FfsTransport):
     os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(1))
 
 
+class Sensors:
+  """The V3 server leaves its temperature and power out of about every second reply, for up to 4 s in a row."""
+  values, at = {}, 0.
+
+  def fill(self, state):
+    now = time.monotonic()
+    if not isinstance(state, dict) or 'temp_c' in state:
+      self.values, self.at = state or {}, now
+      return state
+    return {**self.values, **state} if now - self.at < SENSORS_KEPT else state
+
+
 def serve_local(listener, client, peer, wifi=None):
   publisher = Publisher(navi=bool(peer.get(NAVI_CAPABILITY))) if peer.get(HUD_CAPABILITY) else None
   phase = PhasePublisher()
@@ -242,6 +290,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None):
   last_status = 0.
   last_ping = time.monotonic()
   telemetry_updated = 0.
+  sensors = Sensors()
   spec = client.spec
   requested = True
   follows_app = peer.get('protocol') == 3 and may_provision(peer, session_mode())
@@ -259,7 +308,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None):
       if orin_v3 and needs_switch():
         raise PreparationDeferred('Preparing the requested Jetson model')
       update_affinity()
-      publish('ready', spec=spec, peer=peer, telemetry=client.last_state, telemetry_updated=telemetry_updated)
+      publish('ready', spec=spec, peer=peer, telemetry=sensors.fill(client.last_state), telemetry_updated=telemetry_updated)
       last_status = time.monotonic()
     try:
       connection, _ = listener.accept()
@@ -292,7 +341,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None):
               params.put_bool_nonblocking('ClusterHudConnected', bool((client.last_state or {}).get('carrot_hud_connected')))
             publish('ready', spec=spec, peer=peer, timings=list(client.last_timings),
                     switch_pending=orin_v3 and needs_switch(),
-                    telemetry=client.last_state, telemetry_updated=telemetry_updated,
+                    telemetry=sensors.fill(client.last_state), telemetry_updated=telemetry_updated,
                     navigation_tail=getattr(publisher, 'tail_stats', {}))
             last_status = time.monotonic()
           receive_started = time.monotonic()
@@ -376,7 +425,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None):
 
 
 def main():
-  global TRANSPORT_MODE, SESSION_MODE, ACTIVE_UDC, ACTIVE_HOST, SESSION_DETACHED
+  global TRANSPORT_MODE, SESSION_MODE, ACTIVE_UDC, ACTIVE_HOST, SESSION_DETACHED, NAP, SLEPT
   logging.basicConfig(level=logging.INFO)
   TRANSPORT_MODE = transport_mode()
   SESSION_MODE = TRANSPORT_MODE
@@ -411,6 +460,7 @@ def main():
   peer = None
   owner = cable = None
   cleanup_error = None
+  stuck, retry_at = None, 0.  # the cable to close again, when that is all that did not clean up
   usb_probes = 0
   usb_mode = None
   tcp_seen = False
@@ -418,16 +468,28 @@ def main():
   initial_connect_started = None
   runtime_handoff_started = None
   ready_once = False
+  if TRANSPORT_MODE == 'auto':
+    NAP = Nap(state=lambda: STATE, attached=_role_attached).start()
   try:
     while True:
       update_affinity()
       if cleanup_error:
+        # The helper checks its own DHCP server, firewall rule and address again: once they are gone the cable may be set up anew.
+        if stuck is not None and time.monotonic() >= retry_at:
+          cleanup_error, stuck = close_cable(stuck, None)
+          retry_at = time.monotonic() + CLEANUP_RETRY
+          if cleanup_error is None:
+            log.warning('Jetlink cable cleanup finished late; connecting again')
+            # Nobody watched the cable meanwhile: what was chosen for the last host is not for the next one.
+            SESSION_DETACHED = True
+            continue
         publish('blocked', peer=None, error=cleanup_error)
         time.sleep(1)
         continue
       if SESSION_DETACHED or not host_attached():
         if owner is not None or cable is not None:
-          cleanup_error = close_resources(cable, owner)
+          cleanup_error, stuck = close_cable(cable, owner)
+          retry_at = time.monotonic() + CLEANUP_RETRY
           owner = cable = None
         peer = None
         SESSION_MODE = TRANSPORT_MODE
@@ -444,7 +506,11 @@ def main():
           initial_connect_started, ready_once = None, False
         if cleanup_error:
           continue
-        hint = {}
+        if NAP is not None and NAP.asleep:
+          owner, cable, cleanup_error = sit_out(NAP)
+          initial_connect_started = None
+          continue
+        hint, SLEPT = {}, False
         if TRANSPORT_MODE == 'host':
           hint['preparation'] = {'stage': 'usb-host', 'message': 'Waiting for the Jetson on the powered USB 3 hub'}
         if TRANSPORT_MODE in ('auto', 'ios', 'android'):
@@ -565,32 +631,40 @@ def main():
         publish('loading', peer=peer)
         from openpilot.common.params import Params
         params = Params()
-        last_progress = 0.
 
-        def progress(stage, fraction, message, current_peer=peer):
-          nonlocal last_progress
-          if time.monotonic() - last_progress >= 1:
-            publish('loading', peer=current_peer, preparation={'stage': stage, 'fraction': fraction, 'message': str(message)[:160]})
-            last_progress = time.monotonic()
+        while True:
+          progress = progress_of(peer)
 
-        if jetson_models.compatible(peer, session_mode()):
-          peer = wait_for_choice(client, peer, host_attached, progress)
-          prepare_orin(client, peer, host_attached, progress)
-        else:
-          peer = wait_for_selection(client, peer, progress)
-          prepare(client, peer, lambda current=params: current.get_bool('IsOffroad') and not current.get_bool('IsOnroad'),
-                  host_attached, progress, mode=session_mode())
-        spec = client.spec
-        if spec is None:
-          raise ValueError('Jetlink preparation completed without a model spec')
-        # Warm independently of camera/modeld; every real session resets state.
-        if getattr(client, 'orin_v3', False) is not True:
-          for frame in range(10):
-            client.infer(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.packed_nelem, np.float32), frame, reset=True)
-        log.info('Jetlink ready: %s', peer)
-        ready_once = True
-        runtime_handoff_started = None
-        serve_local(listener, client, peer, wifi)
+          try:
+            if jetson_models.compatible(peer, session_mode()):
+              with contextlib.suppress(OSError):  # A full disk is no reason to stay without the Jetson.
+                jetson_models.set_held(cached(peer))
+              peer = wait_for_choice(client, peer, host_attached, progress)
+              prepare_orin(client, peer, host_attached, progress)
+            else:
+              peer = wait_for_selection(client, peer, progress)
+              prepare(client, peer, lambda current=params: current.get_bool('IsOffroad') and not current.get_bool('IsOnroad'),
+                      host_attached, progress, mode=session_mode())
+            spec = client.spec
+            if spec is None:
+              raise ValueError('Jetlink preparation completed without a model spec')
+            # Warm independently of camera/modeld; every real session resets state.
+            if getattr(client, 'orin_v3', False) is not True:
+              for frame in range(10):
+                client.infer(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.packed_nelem, np.float32), frame, reset=True)
+            log.info('Jetlink ready: %s', peer)
+            ready_once = True
+            runtime_handoff_started = None
+            serve_local(listener, client, peer, wifi)
+            break
+          except PreparationDeferred as exc:
+            if getattr(client, 'orin_v3', False) is not True or client.dead or SESSION_DETACHED or not host_attached():
+              raise
+            log.info('%s', exc, exc_info=exc.__cause__)
+            publish('loading', peer=peer, preparation={'stage': 'waiting', 'message': str(exc)[:160]})
+            time.sleep(1)
+          # A Jetson that does not answer this gets the cable set up anew, as after any other failure.
+          peer = start_over(client)
       except RuntimeHandoff as exc:
         now = time.monotonic()
         if runtime_handoff_started is None:
@@ -648,7 +722,10 @@ def main():
         elif transport is owner or cable is None or getattr(cable, 'listener', None) is None:
           # Failed startup is not a valid persistent listener. Do not retry a
           # gadget whose cleanup could not prove the previous owner is gone.
-          cleanup_error = close_resources(cable, owner) or cleanup_error
+          error, stuck = close_cable(cable, owner)
+          stuck = None if cleanup_error else stuck
+          cleanup_error = cleanup_error or error
+          retry_at = time.monotonic() + CLEANUP_RETRY
           cable = owner = None
         peer = None
         SESSION_MODE = TRANSPORT_MODE
@@ -659,17 +736,86 @@ def main():
     publish('stopped')
 
 
+def name_driver(gadget=None):
+  """The Jetson wakes up for somebody at the car. It reads this name as soon as the comma is on its USB, and lights the panel seconds before
+  the first data (cluster_host.py). With the usual one, which setup_gadget.sh writes every time, it waits for that."""
+  try:
+    (Path(gadget or GADGET) / 'configs/c.1/strings/0x409/configuration').write_text(DRIVER)
+  except OSError:
+    log.warning('The Jetson was not told that it wakes for the driver', exc_info=True)
+
+
+def sit_out(nap):
+  """Off the USB until the Jetson is needed: (owner, cable, cleanup error) for the next session. All but the signal on the bus is ready."""
+  global SLEPT, SESSION_DETACHED
+  nap.leave()
+  SLEPT, noted, error = True, -1., None
+
+  def note(state='waiting', stage='nap', always=True):
+    nonlocal noted
+    if always or time.monotonic() - noted >= 1:  # A report counts for some seconds.
+      noted = time.monotonic()
+      publish(state, peer=None, preparation={'stage': stage, 'message': 'The Jetson sleeps' if stage == 'nap' else 'The Jetson wakes up'})
+
+  for _ in range(2):  # Once more after a failure: the way of any other session signals only once.
+    try:
+      owner = None
+      note()
+      setup_gadget('auto')
+      owner = CarrotTransport('/dev/ffs-jetlink')
+      owner.gadget = GADGET
+      while nap.asleep:
+        note(always=False)
+        time.sleep(.02)
+      if nap.lost:
+        SLEPT = False
+        return None, None, close_resources(owner)
+      if nap.driver:
+        name_driver()
+      note('connecting', 'wake')
+      cable, took = come_back(nap, owner, MobileCable, next(Path('/sys/class/udc').iterdir()).name, _role_attached,
+                              lambda: note('connecting', 'wake', always=False))
+      if took is None:
+        nap.gone()
+        SLEPT, SESSION_DETACHED = False, True  # The next one is met from the beginning.
+      log.warning('Jetson nap over: on its USB after %s s', took and round(took, 2))
+      return owner, cable, None
+    except Exception:
+      log.exception('Jetson nap')
+      error = close_resources(owner)
+      while nap.asleep:
+        note()
+        time.sleep(.2)
+      SLEPT = not nap.lost
+      if error or nap.lost:
+        break
+  return None, None, error
+
+
+def close_one(resource):
+  try:
+    if resource is not None:
+      resource.close()
+  except Exception as exc:
+    log.exception('Jetlink %s cleanup failed', type(resource).__name__)
+    return exc
+
+
+def unsafe(failures):
+  text = '; '.join(f'{type(resource).__name__}: {exc}' for resource, exc in failures if exc is not None)
+  return f'Unsafe Jetlink cleanup; restart/reboot offroad before retrying: {text}'[:300] if text else None
+
+
 def close_resources(*resources):
   """Log every cleanup failure; caller must block rather than reclaim unsafely."""
-  failures = []
-  for resource in resources:
-    if resource is not None:
-      try:
-        resource.close()
-      except Exception as exc:
-        log.exception('Jetlink %s cleanup failed', type(resource).__name__)
-        failures.append(f'{type(resource).__name__}: {exc}')
-  return ('Unsafe Jetlink cleanup; restart/reboot offroad before retrying: ' + '; '.join(failures))[:300] if failures else None
+  return unsafe([(resource, close_one(resource)) for resource in resources])
+
+
+def close_cable(cable, owner):
+  """(error, the cable if closing it again may be all that is missing). An owner that may still hold USB stays blocked."""
+  late, held = close_one(cable), close_one(owner)
+  again = isinstance(late, MobileLinkError) and not isinstance(late, UnsafeCleanupError) and held is None
+  return unsafe([(cable, late), (owner, held)]), cable if again else None
 
 
 def session_mode():

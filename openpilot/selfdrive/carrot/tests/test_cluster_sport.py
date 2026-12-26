@@ -1,0 +1,728 @@
+"""HUD layout 3's sport screen: both pedals at a standstill arm it, letting the brake go runs the clock to 100 km/h."""
+import math
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+CARROT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CARROT_DIR / "cluster"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import cluster_layout3 as L3
+import cluster_reverse as RV
+import cluster_sport as SP
+from cluster_models import ClusterAlert, HudLaunchCar, HudLaunchInput, HudVehicleInfo
+from test_cluster_layout3 import base_state, renderer_class  # noqa: F401  (the fixture)
+
+RENDER = pytest.mark.skipif(os.environ.get("CLUSTER_RENDER_TESTS") != "1", reason="needs a GL window; set CLUSTER_RENDER_TESTS=1")
+
+
+def steady(accel: float, at: float = 0.0):
+  """Speed (m/s) of a car that pulls away at `at` with a constant acceleration."""
+  return lambda t: max(0.0, accel * (t - at))
+
+
+class Drive:
+  """Feeds a timer the readings of a car, `hz` a second, the comma's clock 5000 s ahead of the screen's."""
+
+  def __init__(self, hz: float = 20.0, offset: float = 0.0, gear: str = "D"):
+    self.timer = SP.LaunchTimer()
+    self.step, self.n, self.offset, self.gear = 1.0 / hz, 0, offset, gear
+    self.phases = [SP.OFF]
+
+  @property
+  def t(self) -> float:
+    return self.offset + self.n * self.step
+
+  def to(self, end: float, speed=0.0, gas=0.0, brake=False, gear: str | None = None, reading: bool = True) -> "Drive":
+    """speed, gas and brake: values, or functions of the time."""
+    self.gear = gear or self.gear
+    while self.t + self.step <= end + 1e-9:
+      self.n += 1
+      v, g, b = (x(self.t) if callable(x) else x for x in (speed, gas, brake))
+      at = HudLaunchInput(5000.0 + self.t, v, v == 0.0, g > 0.03, bool(b), g) if reading else None
+      self.timer.update(at, self.gear, self.t)
+      if self.timer.phase != self.phases[-1]:
+        self.phases.append(self.timer.phase)
+    return self
+
+  def armed(self, until: float = 2.0) -> "Drive":
+    return self.to(until - 1.0, brake=True).to(until, gas=0.6, brake=True)
+
+
+# --- the start and the times ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("hz", (20.0, 100.0))
+@pytest.mark.parametrize("late", (0.0, 0.3, 0.6, 0.9))
+def test_times_come_from_the_stamps_not_from_the_readings_rate(hz, late):
+  """4 m/s^2 from the moment the brake goes: 0-60 in 4.13 s, 0-100 in 6.91 s, wherever the readings fall."""
+  go = 2.0
+  car = Drive(hz, offset=late / hz).to(1.0, brake=True)
+  car.to(12.0, speed=steady(4.0, go), gas=0.9, brake=lambda t: t < go)
+  assert car.phases == [SP.OFF, SP.READY, SP.RUN, SP.DONE]
+  record, off = car.timer.record, 0.5 / hz + 0.002
+  assert record.first_s == pytest.approx(59.5 / 3.6 / 4.0, abs=off)
+  assert record.final_s == pytest.approx(99.5 / 3.6 / 4.0, abs=off)
+  assert record.final_s - record.first_s == pytest.approx(40 / 3.6 / 4.0, abs=0.002), "between two crossings: exact"
+
+
+def test_the_clock_runs_from_the_brake_and_needs_no_reading_to_move():
+  car = Drive().armed()
+  assert (car.timer.phase, car.timer.elapsed(car.t)) == (SP.READY, 0.0)
+  car.to(3.0, speed=steady(4.0, 2.0), gas=0.9)
+  assert car.timer.phase == SP.RUN
+  assert car.timer.elapsed(3.0) == pytest.approx(1.0, abs=0.026)
+  assert car.timer.elapsed(3.033) - car.timer.elapsed(3.0) == pytest.approx(0.033), "a frame between two readings"
+
+
+def test_both_pedals_must_be_down_together_and_standing():
+  assert Drive().to(1.0, brake=True).to(1.2, gas=0.3, brake=True).to(3.0, brake=True).phases == [SP.OFF], "a foot changing over"
+  assert Drive().to(3.0, speed=2.0, gas=0.6, brake=True).phases == [SP.OFF], "rolling"
+  assert Drive().to(3.0, gas=0.0, brake=True).phases == [SP.OFF]
+  assert Drive().armed().timer.phase == SP.READY
+
+
+def test_letting_go_of_the_accelerator_leaves_the_waiting_screen():
+  car = Drive().armed().to(3.0, brake=True)
+  assert car.timer.phase == SP.READY, "a moment to press again"
+  assert car.to(4.0, brake=True).timer.phase == SP.OFF
+  assert Drive().armed().to(4.0).timer.phase == SP.OFF, "both off"
+  # brake off first, the accelerator a moment later: the clock starts at the accelerator
+  car = Drive().armed().to(2.4).to(3.4, speed=steady(4.0, 2.4), gas=0.9)
+  assert car.timer.phase == SP.RUN
+  assert car.timer.elapsed(3.4) == pytest.approx(1.0, abs=0.026)
+
+
+def test_flooring_it_from_a_standstill_is_timed_from_the_press():
+  """Without the brake: the pedal goes down over a second, and the time counts from its first touch."""
+  car = Drive().to(1.0, brake=True).to(1.3)
+  car.to(9.0, speed=steady(4.0, 1.5), gas=lambda t: min(1.0, t - 1.3))
+  assert car.phases == [SP.OFF, SP.RUN, SP.DONE], "it never waited"
+  assert car.timer.record.final_s == pytest.approx(0.2 + 99.5 / 3.6 / 4.0, abs=0.06)
+
+
+def test_an_everyday_start_shows_nothing():
+  """The hardest one of 90 recorded took 0.40 of the pedal; flooring it later, on the move, is not a start either."""
+  assert Drive().to(1.0, brake=True).to(9.0, speed=steady(1.5, 1.2), gas=0.40).phases == [SP.OFF]
+  car = Drive().to(1.0, brake=True).to(5.0, speed=steady(1.5, 1.2), gas=0.2).to(12.0, speed=steady(1.5, 1.2), gas=1.0)
+  assert car.phases == [SP.OFF]
+  assert Drive().to(5.0, speed=8.0).to(9.0, speed=lambda t: 8.0 + 3.0 * (t - 5.0), gas=1.0).phases == [SP.OFF]
+
+
+def test_a_slow_display_still_times_a_start():
+  """ClusterHudFps goes down to 5, and a reading may be missed at the worst moment: both ways of starting work, and the
+  start is no further off than the result says."""
+  for hz in (5.0, 6.0, 10.0, 20.0):
+    for missed in (False, True):
+      def run(gas_from, brake_to, hz=hz, missed=missed):
+        car = Drive(hz)
+        for _ in range(int(12.0 * hz)):
+          t = car.t + car.step
+          car.to(t, speed=steady(4.0, 2.0), gas=0.9 if t >= gas_from else 0.0, brake=t < brake_to,
+                 reading=not (missed and round(t * hz) == round(2.0 * hz)))
+        return car.timer.record
+      for record in (run(1.0, 2.0), run(2.0, 2.0)):
+        assert record.final_s == pytest.approx(99.5 / 3.6 / 4.0, abs=record.off_s + 0.02), (hz, missed)
+        assert record.off_s == pytest.approx((2 if missed else 1) * 0.5 / hz)
+
+
+@pytest.mark.parametrize("hz", (6.0, 10.0, 20.0, 30.0, 100.0))
+def test_a_short_hold_arms_it_wherever_the_readings_fall(hz):
+  for i in range(10):
+    at = 1.0 + 0.02 * i
+    car = Drive(hz).to(0.9, brake=True)
+    car.to(3.0, gas=lambda t, at=at: 0.3 if t >= at else 0.0, brake=lambda t, at=at: t < at + 0.45, speed=steady(1.0, at + 0.5))
+    assert SP.RUN in car.phases, at
+
+
+def test_a_gap_does_not_count_as_holding_the_pedals():
+  """An everyday change of feet, both down for 0.1 s, right after the car's data was away for a while."""
+  car = Drive().to(1.0, brake=True).to(1.45, reading=False).to(1.55, gas=0.3, brake=True).to(4.0, speed=steady(1.0, 1.6), gas=0.3)
+  assert car.phases == [SP.OFF]
+  car = Drive().to(1.0, brake=True).to(1.1, gas=0.3, brake=True).to(1.6, reading=False).to(4.0, speed=steady(1.0, 1.6), gas=0.3)
+  assert car.phases == [SP.OFF]
+
+
+def test_the_clock_never_starts_again_during_a_run():
+  """Off the accelerator for a quarter second while the car hardly moves, and down again."""
+  car = Drive().armed()
+  car.to(11.0, speed=steady(4.0, 2.4), gas=lambda t: 0.0 if 2.15 < t < 2.41 else 0.9)
+  assert car.timer.record.final_s == pytest.approx(0.4 + 99.5 / 3.6 / 4.0, abs=0.026)
+  # off it for 0.75 s: that run is over, and flooring it from the standstill is a new one
+  car = Drive().armed().to(2.25, gas=0.9).to(3.0).to(11.0, speed=steady(4.0, 3.0), gas=0.9)
+  assert car.timer.record.final_s == pytest.approx(99.5 / 3.6 / 4.0, abs=0.026)
+
+
+def test_lifting_off_just_before_a_goal():
+  """It rolls past 100 between the same two readings that end the run: that counts. Exactly 0.7 s off does not end it,
+  whatever the clock reads."""
+  def speed(t):
+    return 4.0 * (t - 2.0) if t < 8.89 else 99.5 / 3.6 + (t - 9.625) * 0.26   # the readings are at 9.60 and 9.65
+  car = Drive().armed().to(8.9, speed=speed, gas=0.9).to(10.0, speed=speed)
+  assert car.timer.record.final_s == pytest.approx(9.625 - 2.0, abs=0.026)
+  for offset in (0.0, 0.05, 0.1, 0.15):
+    car = Drive(offset=offset).to(1.0 + offset, brake=True).to(2.0 + offset, gas=0.6, brake=True)
+    car.to(4.0 + offset, speed=steady(3.0, 2.0 + offset), gas=0.9).to(4.7 + offset, speed=6.0).to(4.8 + offset, speed=6.0, gas=0.9)
+    assert car.timer.phase == SP.RUN, offset
+
+
+# --- how a run ends --------------------------------------------------------------------------------------------------------
+def test_braking_or_lifting_before_60_ends_it_without_a_result():
+  for ending in ({"gas": 0.0, "brake": True}, {"gas": 0.0}):
+    car = Drive().armed().to(4.0, speed=steady(4.0, 2.0), gas=0.9).to(5.0, speed=7.0, **ending)
+    assert car.timer.phase == SP.STOPPED, ending
+    assert car.timer.record.first_s is None
+    assert car.to(5.0 + SP.RESULT_S, speed=7.0).timer.phase == SP.OFF, "back by itself"
+
+
+def test_a_short_lift_does_not_end_it():
+  car = Drive().armed().to(4.0, speed=steady(4.0, 2.0), gas=0.9).to(4.5, speed=steady(4.0, 2.0)).to(12.0, speed=steady(4.0, 2.0), gas=0.9)
+  assert car.timer.record.final_s == pytest.approx(99.5 / 3.6 / 4.0, abs=0.026)
+
+
+def test_past_60_the_result_is_0_to_60():
+  car = Drive().armed().to(7.0, speed=steady(4.0, 2.0), gas=0.9).to(7.5, speed=18.0, brake=True)
+  assert car.timer.phase == SP.DONE
+  assert car.timer.record.first_s == pytest.approx(59.5 / 3.6 / 4.0, abs=0.026)
+  assert car.timer.record.final_s is None
+
+
+def test_a_held_car_and_a_slow_one_do_not_run_for_ever():
+  assert Drive().armed().to(8.0, gas=0.9).timer.phase == SP.STOPPED, "the parking brake is on"
+  slow = Drive().armed().to(2.0 + SP.MAX_RUN_S + 1.0, speed=lambda t: min(12.0, max(0.0, t - 2.0)), gas=0.6)
+  assert slow.timer.phase == SP.STOPPED
+
+
+def test_ten_seconds_after_a_run_the_driving_layout_is_back():
+  end = 2.0 + 99.5 / 3.6 / 4.0
+  for after in ({"speed": 25.0}, {"brake": True}, {"speed": 3.0, "gas": 0.2}):   # driving on, stopped, pulling away
+    car = Drive().armed().to(9.0, speed=steady(4.0, 2.0), gas=0.9)
+    assert car.to(end + SP.RESULT_S - 0.2, **after).timer.phase == SP.DONE
+    assert car.to(end + SP.RESULT_S + 0.2, **after).timer.phase == SP.OFF
+  car = Drive().armed().to(4.0, speed=steady(4.0, 2.0), gas=0.9).to(4.5, speed=6.0, brake=True)
+  assert car.timer.phase == SP.STOPPED, "short of the first goal"
+  assert car.to(13.8, speed=6.0).timer.phase == SP.STOPPED and car.to(14.3, speed=6.0).timer.phase == SP.OFF
+  assert SP.RESULT_S == 10.0
+
+
+def test_a_second_run_starts_over():
+  car = Drive().armed().to(9.0, speed=steady(4.0, 2.0), gas=0.9).to(12.0, speed=10.0, brake=True).to(13.0, brake=True)
+  assert car.timer.phase == SP.DONE and car.timer.record.final_s is not None
+  car.to(14.0, gas=0.6, brake=True)
+  assert car.timer.phase == SP.READY
+  car.to(15.0, speed=steady(3.0, 14.0), gas=0.9)
+  assert car.timer.phase == SP.RUN and car.timer.record.first_s is None
+  car.to(16.0, speed=2.0, brake=True)
+  assert car.timer.phase == SP.STOPPED
+
+
+@pytest.mark.parametrize("gear", ("P", "R", "N"))
+def test_never_in_p_r_or_n(gear):
+  assert Drive(gear=gear).to(1.0, brake=True).to(3.0, gas=0.9, brake=True).to(6.0, speed=steady(2.0, 3.0), gas=0.9).phases == [SP.OFF]
+  assert Drive().armed().to(2.1, gas=0.6, brake=True, gear=gear).timer.phase == SP.OFF
+  assert Drive().armed().to(3.0, speed=steady(4.0, 2.0), gas=0.9).to(3.1, speed=4.0, gas=0.9, gear=gear).timer.phase == SP.OFF
+
+
+def test_a_gap_in_the_cars_data():
+  def running():
+    return Drive().armed().to(4.0, speed=steady(4.0, 2.0), gas=0.9)
+  car = running().to(4.4, reading=False).to(12.0, speed=steady(4.0, 2.0), gas=0.9)
+  assert car.timer.record.final_s == pytest.approx(99.5 / 3.6 / 4.0, abs=0.026), "a late one: the line across it is short"
+  car = running().to(5.0, reading=False)
+  assert car.timer.phase == SP.OFF
+  assert car.to(12.0, speed=steady(4.0, 2.0), gas=0.9).timer.phase == SP.OFF, "and it does not start in the middle"
+  assert car.phases[-1] == SP.OFF
+  # 100 passed within a gap: the time ends there, not at the reading after it
+  car = Drive().armed().to(8.7, speed=steady(4.0, 2.0), gas=0.9).to(9.1, reading=False).to(9.2, speed=steady(4.0, 2.0), gas=0.9)
+  assert car.timer.record.final_s == pytest.approx(99.5 / 3.6 / 4.0, abs=0.026)
+  # the same reading again (a frame between two): nothing changes, and it does not count as new
+  car = Drive().armed()
+  at = car.timer._prev
+  assert car.timer.phase == SP.READY
+  for i in range(30):
+    car.timer.update(at, "D", car.t + 0.03 * i)
+  assert car.timer.phase == SP.OFF
+
+
+# --- the car's readings ------------------------------------------------------------------------------------------------------
+def car_state(wheels=(0.0,) * 4, raw=0.0, **changes):
+  fl, fr, rl, rr = wheels
+  return SimpleNamespace(**{"wheelSpeeds": SimpleNamespace(fl=fl, fr=fr, rl=rl, rr=rr), "vEgoRaw": raw, "vEgo": raw,
+                            "vEgoCluster": raw, "standstill": False,
+                            "gasPressed": True, "brakePressed": False, "gas": 0.5, **changes})
+
+
+GM = HudLaunchCar("gm", "CHEVROLET_MALIBU_ASCM")
+TRAVERSE = HudLaunchCar("gm", "CHEVROLET_TRAVERSE", pedal_board=True)
+BOLT = HudLaunchCar("gm", "CHEVROLET_BOLT_ACC_PEDAL", pedal_board=True, single_speed=True)
+HYUNDAI = HudLaunchCar("hyundai", "HYUNDAI_ELANTRA")
+CANFD_HYBRID = HudLaunchCar("hyundai", flags=SP.HYUNDAI_CANFD | SP.HYUNDAI_HYBRID)
+
+
+def test_gas_fraction_in_every_unit():
+  assert SP.gas_fraction(0.4, True, GM) == 0.4, "AcceleratorPedal2"
+  assert SP.gas_fraction(12.84, False, TRAVERSE) == 0.0 and SP.gas_fraction(323.4, True, TRAVERSE) == 1.0, "a comma pedal"
+  assert SP.gas_fraction(137.6, True, TRAVERSE) == pytest.approx(0.40, abs=0.005), "the hardest everyday start"
+  for rest in (-15.7, 0.6, 1.4, 3.8, 9.3):   # as its logs read with the foot off
+    assert SP.gas_fraction(rest, False, BOLT) < 0.03, "a Bolt's board at rest is not the floor"
+  assert SP.gas_fraction(160.3, True, BOLT) == pytest.approx(0.69, abs=0.005)
+  assert SP.gas_fraction(0.7, True, HYUNDAI) == 0.7 and SP.gas_fraction(70.0, True, HudLaunchCar("chrysler")) == 0.7
+  assert SP.gas_fraction(1.0, True, HudLaunchCar("honda")) is None, "1 of 255 there, not the floor"
+  assert SP.gas_fraction(0.39, True, HudLaunchCar("subaru")) is None, "the floor on an older one, not on a newer one"
+  assert SP.gas_fraction(1022 * 0.25 / 1023, True, CANFD_HYBRID) == pytest.approx(1.0, abs=0.002)
+  assert SP.gas_fraction(0.0, True, HudLaunchCar("toyota")) is None, "down, but not how far"
+  assert SP.gas_fraction(0.0, False, HudLaunchCar("toyota")) == 0.0
+  assert SP.gas_fraction(float("nan"), True, GM) is None
+
+
+def test_hyundai_flags():
+  from opendbc.car.hyundai.values import HyundaiFlags
+  assert (SP.HYUNDAI_HYBRID, SP.HYUNDAI_CANFD) == (HyundaiFlags.HYBRID, HyundaiFlags.CANFD)
+
+
+def test_both_pedals_on_a_hyundai():
+  """Its TCS13 says accelerator while both are down; the brake lamp says the rest."""
+  both = car_state(gasPressed=True, brakePressed=False, brakeLights=True, brakeHoldActive=False)
+  assert SP.launch_input(both, 7.0, HYUNDAI).brake_on
+  assert not SP.launch_input(both, 7.0, GM).brake_on, "a GM's own switch is right"
+  assert not SP.launch_input(both, 7.0, CANFD_HYBRID).brake_on, "lit by slowing down alone there"
+  lifted = car_state(gasPressed=False, brakePressed=False, brakeLights=True, brakeHoldActive=False)
+  assert not SP.launch_input(lifted, 7.0, HYUNDAI).brake_on, "lit by regeneration"
+  both.brakeHoldActive = True
+  assert not SP.launch_input(both, 7.0, HYUNDAI).brake_on, "the hold lights the lamp too"
+  both.brakePressed = True
+  assert SP.launch_input(both, 7.0, HYUNDAI).brake_on
+
+
+def test_the_gear_of_every_car():
+  gear = SimpleNamespace(valid=True, engaged=3, commanded=4)
+  at = SP.launch_input(car_state(transmissionGear=gear, gearStep=2), 7.0, GM)
+  assert (at.gear, at.gear_told) == (3, 4)
+  at = SP.launch_input(car_state(transmissionGear=gear), 7.0, BOLT)
+  assert (at.gear, at.gear_told) == (0, 0), "electric"
+  gear.valid = False
+  at = SP.launch_input(car_state(transmissionGear=gear, gearStep=2), 7.0, GM)
+  assert (at.gear, at.gear_told) == (2, 0), "carState.gearStep"
+  for step in (0, -1, 14):
+    assert SP.launch_input(car_state(gearStep=step), 7.0, GM).gear == 0
+
+
+@pytest.mark.parametrize("hz", (10, 20, 100))
+@pytest.mark.parametrize("pull, comes", ((2.7, False), (3.3, True), (6.7, True)))
+def test_a_hard_start_without_knowing_the_pedal(hz, pull, comes):
+  """Most Toyotas, Hyundai's CAN FD engines: the pedal is down, but not how far."""
+  timer = SP.LaunchTimer()
+  for i in range(10 * hz):
+    t = i / hz
+    v = min(28.0, max(0.0, pull * (t - 1.3)))
+    timer.update(HudLaunchInput(t, v, v == 0.0, t >= 1.0, False, None), "D", t)
+    if timer.phase == SP.RUN and timer.record.final_s is None:
+      assert timer.start == pytest.approx(1.0, abs=0.06), "timed from the first touch, not from when it came up"
+  assert (timer.record.first_s is not None) == comes
+
+
+@pytest.mark.parametrize("speed", (2.0, 5.0, 22.0))
+@pytest.mark.parametrize("then", (0.0, 1.5))
+def test_a_jump_is_no_start(speed, then):
+  """As card starts, a car on the move reads 0 km/h and the next moment its speed."""
+  timer = SP.LaunchTimer()
+  for i in range(80):
+    t = i * 0.05
+    v = 0.0 if t < 1.0 else speed + then * (t - 1.0)
+    timer.update(HudLaunchInput(t, v, v == 0.0, t >= 0.9, False, None), "D", t)
+    assert timer.phase == SP.OFF
+
+
+def test_the_times_go_by_the_cluster():
+  """User, 2026-12-26. The Traverse's reads 100 at 95 by the wheels; the g stays the car's."""
+  kph = 1 / 3.6
+  at = SP.launch_input(car_state((95 * kph,) * 4, 95 * kph, vEgoCluster=100 * kph), 7.0, GM)
+  assert at.cluster_mps == pytest.approx(100 * kph) and at.speed_mps == pytest.approx(95 * kph)
+  at = SP.launch_input(car_state((97 * kph, 97 * kph, 95 * kph, 95 * kph), 96 * kph, vEgoCluster=101 * kph), 7.0, GM)
+  assert at.cluster_mps == pytest.approx(101 * kph), "pulling hard: still the number on the screen"
+  at = SP.launch_input(car_state((17.9, 17.9, 13.6, 13.5), 15.7, vEgoCluster=16.8), 7.0, GM)
+  assert at.cluster_mps == pytest.approx(13.55 * SP.SLIP * 16.8 / 15.7), "00000312--24: the front wheels spin"
+  assert SP.launch_input(car_state((10.0,) * 4, 10.0, vEgoCluster=0.0), 7.0, GM).cluster_mps == 10.0, "a car without one"
+  assert SP.launch_input(car_state((10.0,) * 4, 10.0, vEgoCluster=float("nan")), 7.0, GM) is None
+  timer = SP.LaunchTimer()
+  for i in range(200):
+    t = i * 0.05
+    v = max(0.0, 4.0 * (t - 2.0))
+    timer.update(HudLaunchInput(t, v, v == 0.0, t >= 1.0, t < 2.0, 1.0 if t >= 1.0 else 0.0, cluster_mps=v / 0.95), "D", t)
+    if timer.phase == SP.DONE:
+      break
+  assert timer.record.final_s == pytest.approx(99.5 * 0.95 * kph / 4.0, abs=0.026) and timer.record.first_s == pytest.approx(59.5 * 0.95 * kph / 4.0, abs=0.026)
+
+
+@pytest.mark.parametrize("top, shown", ((99.45, "99"), (99.55, "100"), (59.45, "59"), (59.55, "60")))
+def test_the_time_stands_when_the_screen_reads_it(top, shown):
+  """Also when the car goes no faster: carState's Float32 of 60 km/h is a little under 60."""
+  timer = SP.LaunchTimer()
+  for i in range(250):
+    t = i * 0.05
+    v = min(top / 3.6, max(0.0, 4.0 * (t - 2.0)))
+    timer.update(HudLaunchInput(t, v, v == 0.0, t >= 1.0, t < 2.0, 1.0 if t >= 1.0 else 0.0, cluster_mps=v), "D", t)
+  assert L3.speed_text(replace(base_state(), display_speed_kph=top, speed_known=True)) == shown
+  assert (timer.record.first_s is not None) == (top > 59.5) and (timer.record.final_s is not None) == (top > 99.5)
+
+
+def test_spinning_wheels_do_not_count():
+  """00000312--24 at 45.7 s: the front wheels at 64 km/h, the rear ones and the car at 49."""
+  at = SP.launch_input(car_state((17.9, 17.9, 13.6, 13.5), 15.7), 7.0, GM)
+  assert at.speed_mps == pytest.approx(13.55) and at.t_s == 7.0
+  assert SP.launch_input(car_state((8.0, 8.0, 0.0, 0.0), 4.0), 7.0, GM).speed_mps == 0.0, "only the front ones turn"
+  assert SP.launch_input(car_state((0.0,) * 4, 12.0), 7.0, GM).speed_mps == 12.0, "a car without wheel speeds"
+  assert SP.launch_input(car_state((float("nan"),) * 4), 7.0, GM) is None
+  assert SP.launch_input(SimpleNamespace(), 7.0, GM) is None
+
+
+def pose(rate, valid=True):
+  return SimpleNamespace(angularVelocityDevice=SimpleNamespace(z=rate, valid=valid))
+
+
+def test_the_g_sideways_and_the_gear():
+  """In the Dec 2026 logs a left turn has a negative rate about the device's z, which points down."""
+  at = SP.launch_input(car_state((10.0,) * 4), 7.0, GM, pose(-0.3))
+  assert at.lateral_g == pytest.approx(-3.0 / SP.G) and (at.gear, at.gear_told) == (0, 0)
+  for bad in (None, pose(-0.3, valid=False), pose(float("nan")), SimpleNamespace()):
+    assert SP.launch_input(car_state((10.0,) * 4), 7.0, GM, bad).lateral_g is None
+  gear = SimpleNamespace(valid=True, engaged=2, commanded=4)
+  at = SP.launch_input(car_state(transmissionGear=gear), 7.0, GM)
+  assert (at.gear, at.gear_told) == (2, 4)
+  gear.valid = False
+  assert SP.launch_input(car_state(transmissionGear=gear), 7.0, GM).gear == 0
+
+
+def test_the_commas_own_stamp_is_used_on_a_jetson():
+  """logMonoTime there follows each message's delay (tools/jetlink/hud.py); generations is what the comma stamped."""
+  pytest.importorskip("numpy")
+  try:
+    from cluster_live import OpenpilotLiveSource
+  except Exception as exc:
+    pytest.skip(f"live source import unavailable: {exc}")
+
+  class Sm(dict):
+    logMonoTime = {"carState": 9_050_000_000}
+  source = object.__new__(OpenpilotLiveSource)
+  source.parser = SimpleNamespace(launch_car=GM)
+  source.sm = Sm(carState=car_state((5.0,) * 4, 5.0, gas=323.4))
+  state = source._with_launch(base_state())
+  assert state.launch == HudLaunchInput(9.05, 5.0, False, True, False, 1.0, cluster_mps=5.0), "drawn on the comma"
+  source.sm.update(livePose=pose(0.2))
+  source.sm.alive = {"livePose": True}
+  assert source._with_launch(base_state()).launch.lateral_g == pytest.approx(1.0 / SP.G)
+  source.sm.alive = {"livePose": False}
+  assert source._with_launch(base_state()).launch.lateral_g is None, "an old one says nothing about now"
+  assert not source._with_launch(base_state()).launch.engaged
+  source.parser.selfdrive_enabled = True
+  assert source._with_launch(base_state(cruise_display_state="off")).launch.engaged, "also with no speed set"
+  source.sm.generations = {"carState": 4_000_000_000}
+  assert source._with_launch(base_state()).launch.t_s == 4.0
+  source.sm.valid = {"carState": False}
+  assert source._with_launch(base_state()).launch is None, "the car's messages are not right"
+  source.sm.valid = {"carState": True}
+  source.sm.generations = {}
+  assert source._with_launch(base_state()).launch is None, "nothing came yet"
+
+
+# --- the screen ---------------------------------------------------------------------------------------------------------------
+class Show:
+  """Runs the animator 30 frames a second over readings 20 a second."""
+
+  def __init__(self):
+    self.anim, self.now, self.view = SP.SportAnimator(), 10.0, None
+
+  def to(self, end, speed=0.0, gas=0.0, brake=False, metric=True, lateral=0.0, gears=(1, 1), rpm=3500.0, engaged=False,
+         **changes):
+    while self.now + 1 / 30 <= 10.0 + end + 1e-9:
+      self.now += 1 / 30
+      t = math.floor((self.now - 10.0) * 20.0 + 1e-6) / 20.0
+      v, b = speed(t) if callable(speed) else speed, brake(t) if callable(brake) else brake
+      state = base_state(**{"gear_text": "D", "vehicle_info": HudVehicleInfo(engine_rpm=rpm), **changes})
+      reading = HudLaunchInput(t, v, v == 0.0, gas > 0.03, b, gas, lateral, *gears, engaged)
+      self.view = self.anim.update(replace(state, launch=reading), self.now, metric)
+    return self.view
+
+
+def test_what_the_screen_says():
+  show = Show()
+  assert show.to(1.0, brake=True).progress == 0.0
+  view = show.to(2.0, gas=0.6, brake=True)
+  assert (view.progress, view.phase, view.goal, view.time, view.first) == (1.0, SP.READY, "0 → 100", "0.00", "")
+  assert view.ready > 0.0 and not view.reached
+  view = show.to(5.0, speed=steady(4.0, 2.0), gas=1.0)
+  assert float(view.time) == pytest.approx(3.0, abs=0.06) and view.first == "" and view.ready == 0.0
+  view = show.to(8.0, speed=steady(4.0, 2.0), gas=1.0)
+  assert float(view.first.removeprefix("0 → 60  ")) == pytest.approx(4.13, abs=0.04) and not view.reached
+  view = show.to(9.0, speed=steady(4.0, 2.0), gas=1.0)
+  assert view.reached and float(view.time) == pytest.approx(6.91, abs=0.04), "green from here on"
+  show.to(12.0, speed=5.0, brake=True)
+  view = show.to(14.0, gas=0.6, brake=True)
+  assert (view.phase, view.time, view.first, view.reached) == (SP.READY, "0.00", "", False)
+
+
+def test_a_result_short_of_100():
+  show = Show()
+  show.to(2.0, gas=0.6, brake=True)
+  show.to(7.0, speed=steady(4.0, 2.0), gas=1.0)
+  view = show.to(7.5, speed=18.0, brake=True)
+  assert (view.phase, view.goal, view.first, view.reached) == (SP.DONE, "0 → 60", "", False)
+  assert float(view.time) == pytest.approx(4.13, abs=0.04)
+
+
+def test_a_start_that_is_not_certain_says_so():
+  anim = SP.SportAnimator()
+  for off, first in ((0.1, "0 → 60  4.00  ±0.1초"), (0.125, "0 → 60  4.00  ±0.2초"), (0.05, "0 → 60  4.00")):
+    anim.timer.phase, anim.timer.record = SP.DONE, SP.Record(4.0, 7.0, off)
+    assert anim._content(anim.timer, base_state(), 0.0, SP.METRIC).first == first, "never less than it may be"
+  anim.timer.record = SP.Record(4.0, None, 0.1)
+  assert anim._content(anim.timer, base_state(), 0.0, SP.METRIC).first == "±0.1초"
+
+
+def test_a_critical_alert_and_leaving_d_bring_the_driving_layout_back():
+  show = Show()
+  show.to(1.0, brake=True)
+  assert show.to(2.0, gas=0.6, brake=True).progress == 1.0
+  assert show.to(3.0, gas=0.6, brake=True, alert=ClusterAlert("초록불로 바뀌었어요", status=0)).progress == 1.0
+  assert show.to(4.0, gas=0.6, brake=True, alert=ClusterAlert("핸들을 잡아 주세요", status=1)).progress == 1.0
+  assert show.to(5.0, gas=0.6, brake=True, alert=ClusterAlert("즉시 핸들을 잡으세요", status=2)).progress == 0.0
+  view = show.to(6.0, gas=0.6, brake=True)
+  assert (view.progress, view.driving, view.alpha) == (1.0, 0.0, 1.0)
+  view = show.to(6.1, gas=0.6, brake=True, gear_text="P")
+  assert 0.0 < view.progress < 1.0 and view.time == "0.00", "it fades with what it said"
+  assert show.to(7.0, gas=0.6, brake=True, gear_text="P").progress == 0.0
+
+
+def test_miles():
+  show = Show()
+  show.to(1.0, brake=True, metric=False)
+  assert show.to(2.0, gas=0.6, brake=True, metric=False).goal == "0 → 60"
+  view = show.to(9.0, speed=steady(4.0, 2.0), gas=1.0, metric=False)
+  assert float(view.time) == pytest.approx(59.5 * 1.609344 / 3.6 / 4.0, abs=0.03)
+  assert view.reached and view.first.startswith("0 → 30  ")
+
+
+def test_changing_the_units_drops_what_was_timed():
+  show = Show()
+  show.to(1.0, brake=True)
+  show.to(2.0, gas=0.6, brake=True)
+  assert show.to(10.0, speed=steady(4.0, 2.0), gas=1.0).reached
+  assert show.to(10.5, speed=20.0, metric=False).progress == 0.0
+
+
+@pytest.mark.parametrize("end, phase", ((2.0, SP.READY), (5.0, SP.RUN), (9.5, SP.DONE)))
+def test_engaging_openpilot_brings_the_driving_layout_back_at_once(end, phase):
+  show, moves = Show(), {"speed": steady(4.0, 2.0), "gas": 1.0}
+  show.to(2.0, gas=0.6, brake=True)
+  view = show.to(end, **moves) if end > 2.0 else show.view
+  assert (view.phase, view.progress) == (phase, 1.0)
+  assert show.to(end + 0.5, **moves, lfa_active=True).progress == 1.0, "steering alone is not engaged"
+  view = show.to(end + 0.5 + SP.SPORT_S + 0.1, **moves, engaged=True)
+  assert view.progress == 0.0 and show.anim.timer.phase == SP.OFF
+  assert show.to(end + 3.0, **moves).progress == 0.0, "and it does not come back with the accelerator still down"
+
+
+def test_it_does_not_come_up_while_openpilot_drives():
+  show = Show()
+  show.to(2.0, brake=True, engaged=True)
+  assert show.to(6.0, speed=steady(4.0, 2.0), gas=1.0, engaged=True).progress == 0.0
+
+
+def test_the_g_meter_is_round():
+  """Speeding up rolls the ball down, turning right rolls it left; the rim is G_FULL and holds it."""
+  show = Show()
+  show.to(2.0, gas=0.6, brake=True)
+  view = show.to(5.0, speed=steady(4.0, 2.0), gas=1.0)
+  assert view.g == pytest.approx((0.0, 4.0 / SP.G / SP.G_FULL), abs=0.02)
+  assert float(view.g_text) == pytest.approx(0.41, abs=0.02) and view.g_peak == f"최대 {show.anim._peak:.2f}"
+  view = show.to(6.0, speed=12.0, gas=1.0, lateral=0.3)
+  assert view.g == pytest.approx((-0.5, 0.0), abs=0.02)
+  view = show.to(6.5, speed=12.0, gas=1.0, lateral=-2.0)
+  assert math.hypot(*view.g) == pytest.approx(1.0) and view.g[0] == pytest.approx(1.0, abs=0.01)
+  assert 5 < len(view.trail) <= 0.7 * 30 + 2 and all(0.0 <= age <= 1.0 for _x, _y, age in view.trail)
+  view = show.to(7.5, speed=lambda t: 12.0 - 5.0 * (t - 6.5), gas=1.0)
+  assert view.g[1] < -0.7, "slowing down rolls it up"
+  show.to(9.0, brake=True)
+  assert show.to(10.0, gas=0.6, brake=True).g_peak == "", "each run its own"
+
+
+def test_the_highest_g_is_the_runs():
+  show = Show()
+  show.to(2.0, gas=0.6, brake=True)
+  peak = show.to(9.0, speed=steady(4.0, 2.0), gas=1.0).g_peak
+  assert peak in ("최대 0.41", "최대 0.42")
+  view = show.to(10.5, speed=lambda t: 28.0 - 7.0 * (t - 9.0), brake=True)
+  assert view.phase == SP.DONE and float(view.g_text) > 0.6 and view.g_peak == peak, "braking after it is not"
+  # still pulling harder as it gets there: the moment it does counts
+  show, seen = Show(), []
+  show.to(2.0, gas=0.6, brake=True)
+  while show.view.phase != SP.DONE:
+    show.to(show.now - 10.0 + 1 / 30, speed=lambda t: 0.6 * max(0.0, t - 2.0) ** 2, gas=1.0)
+    seen.append(show.anim.meter.total)
+  assert len(seen) > 100 and seen[-1] == max(seen) and show.view.g_peak == f"최대 {seen[-1]:.2f}"
+  # floored on the way: the time is from the press, and so is this
+  show = Show()
+  show.to(1.0, brake=True)
+  assert show.to(2.0, speed=steady(3.5, 1.0), gas=0.45).progress == 0.0
+  show.to(2.4, speed=lambda t: 3.5 + 1.0 * (t - 2.0), gas=0.45)
+  view = show.to(4.0, speed=lambda t: 3.9 + 2.0 * (t - 2.4), gas=0.7)
+  assert view.phase == SP.RUN and float(view.g_peak.removeprefix("최대 ")) == pytest.approx(3.5 / SP.G, abs=0.02)
+
+
+def test_the_g_meter_ignores_a_gap_and_another_clock():
+  meter = SP.GMeter()
+  for t_s, speed in ((1.0, 0.0), (1.05, 0.1), (3.0, 30.0), (0.5, 0.0), (0.55, 0.0)):
+    meter.update(HudLaunchInput(t_s, speed, False, True, False), t_s, 0.05)
+    assert abs(meter.at[1]) < 0.2
+  meter.update(None, 0.6, 1.0)
+  assert meter.at == (0.0, 0.0)
+
+
+def test_the_light_runs_in_with_the_engine_and_blinks_red_at_its_end():
+  show = Show()
+  show.to(1.0, brake=True, rpm=700.0)
+  assert show.to(2.0, gas=0.6, brake=True, rpm=2150.0).rev_alpha == 0.0, "dark under 2500, also held against the brake"
+  view = show.to(3.0, speed=steady(4.0, 2.0), gas=1.0, rpm=4000.0)
+  assert view.rev == pytest.approx(0.5, abs=0.01) and view.rev_alpha == 1.0 and not view.rev_full
+  pulses = set()
+  for i in range(15):
+    view = show.to(3.0 + (i + 1) / 30, speed=steady(4.0, 2.0), gas=1.0, rpm=5600.0)
+    pulses.add(view.pulse)
+  assert view.rev_full and view.rev == 1.0 and pulses == {1.0, SP.REV_BLINK_LOW}
+  assert show.to(4.0, speed=steady(4.0, 2.0), gas=1.0, rpm=5400.0).rev_full, "it does not flicker about its end"
+  view = show.to(4.5, speed=steady(4.0, 2.0), gas=1.0, rpm=5200.0)
+  assert not view.rev_full and view.pulse == 1.0
+  view = show.to(5.5, speed=steady(4.0, 2.0), gas=1.0, vehicle_info=HudVehicleInfo())
+  assert view.rev_alpha == 0.0, "the engine stands"
+
+
+def test_when_to_change_up():
+  go = SP.SHIFT_SETTLE_S + 0.1
+  petrol, diesel = SP.REV_RPMS, SP.REV_RPMS_DIESEL
+  assert SP.next_gear(1, 1, 5400.0, go, petrol) == 0 and SP.next_gear(1, 1, 5500.0, go, petrol) == 2
+  assert SP.next_gear(2, 4, 4600.0, go, petrol) == 4, "the transmission is on its way, over 3rd"
+  assert SP.next_gear(2, 3, 3000.0, go, petrol) == 0, "an everyday change says nothing"
+  assert SP.next_gear(4, 3, 5600.0, go, petrol) == 5 and SP.next_gear(9, 9, 6000.0, go, petrol) == 0
+  assert SP.next_gear(1, 2, 6000.0, 0.2, petrol) == 0, "right after a change"
+  assert SP.next_gear(0, 0, 6000.0, go, petrol) == 0 and SP.next_gear(1, 1, None, go, petrol) == 0
+  assert SP.next_gear(1, 1, 4200.0, go, diesel) == 2
+
+
+def test_the_gear_and_the_change_up():
+  show = Show()
+  show.to(2.0, gas=0.6, brake=True)
+  view = show.to(4.0, speed=steady(4.0, 2.0), gas=1.0, rpm=4700.0, gears=(1, 1))
+  assert (view.lever, view.gear, view.shift, view.burst) == ("D", "1", 0.0, 1.0)
+  view = show.to(4.5, speed=steady(4.0, 2.0), gas=1.0, rpm=4700.0, gears=(1, 2))
+  assert (view.gear, view.next_gear, view.shift) == ("1", "2", 1.0)
+  view = show.to(4.6, speed=steady(4.0, 2.0), gas=1.0, rpm=4700.0, gears=(2, 2))
+  assert view.gear == "2" and view.gear_in < 1.0 and view.burst < 1.0 and view.shift == 0.0
+  view = show.to(6.0, speed=steady(4.0, 2.0), gas=1.0, rpm=4000.0, gears=(2, 2))
+  assert (view.gear_in, view.burst) == (1.0, 1.0)
+  assert show.to(6.1, speed=steady(4.0, 2.0), gas=1.0, gears=(1, 1)).burst == 1.0, "down: no light"
+  view = show.to(6.5, speed=steady(4.0, 2.0), gas=1.0, gears=(0, 0), gear_text="4")
+  assert (view.lever, view.gear) == ("D", ""), "a car that does not tell its gear, or only as a number"
+
+
+def test_the_speed_makes_room_for_the_turn_and_an_alert():
+  middle = SP.speed_place(0.0, False, 0.0, 0.0)
+  assert middle == (SP.MID_CY, 1.0) == SP.speed_place(1.0, False, 0.0, 0.0), "the turn pill alone has room above it"
+  half = SP.SPEED_SIZE * SP.CAP * 0.5
+  for nav, has_next, alert_h in ((1.0, True, 0.0), (0.0, False, 74.0), (1.0, False, 74.0), (1.0, True, 74.0), (1.0, True, 114.0)):
+    cy, k = SP.speed_place(nav, has_next, 1.0 if alert_h else 0.0, alert_h)
+    above = L3.alert_top(400.0, nav, has_next) + alert_h if alert_h else L3.CONTENT_Y + L3.TBT_Y + L3.TBT_H + L3.NEXT_TAB_H
+    assert cy - half * k >= above + SP.SPEED_GAP - 1e-6 and cy + half * k <= SP.SPEED_FLOOR + 1e-6, (nav, has_next, alert_h)
+    hint = SP.hint_place(cy, k)
+    assert hint is None or cy + half * k + 20.0 <= hint <= SP.HINT_LAST
+  assert SP.hint_place(*middle) == SP.HINT_CY
+
+
+def test_the_running_clock_never_shows_what_it_has_not_reached():
+  assert [SP.seconds_text(s) for s in (0.0, 6.944, 6.949999, 7.29, 12.0)] == ["0.00", "6.94", "6.94", "7.29", "12.00"]
+
+
+# --- drawn --------------------------------------------------------------------------------------------------------------------
+def raylib_55_atlas(file_name, characters, base, padding=4):
+  """GenImageFontAtlas of raylib 5.5, the Jetson's: the atlas it makes and whether every glyph gets a place in it. It
+  sizes the atlas by area first; what is left over once the rows are full keeps a rectangle of uninitialised memory.
+  (6.0, the comma's, makes the atlas larger.)"""
+  from PIL import ImageFont
+  import cluster_sport_draw as D
+  font = ImageFont.truetype(str(D.FONT_DIR / file_name), base / D.EM_TO_RAYLIB)
+  boxes = [font.getmask(ch).getbbox() for ch in characters]
+  widths = [right - left for left, _top, right, _bottom in boxes]
+  row = base + 2 * padding
+  area = (sum(widths) + 2 * padding * len(widths)) * row * 1.2
+  side = 2 ** math.ceil(math.log2(math.sqrt(area)))
+  height = side // 2 if area < side * side / 2 else side
+  x = y = padding
+  for width in widths:
+    if x >= side - width - 2 * padding:
+      x, y = padding, y + row
+      if y > height - base - padding:
+        return (side, height), False
+    x += width + 2 * padding
+  return (side, height), True
+
+
+def test_every_figure_fits_the_atlas():
+  """Seen on the Jetson, 2026-12-26: the decimal point was a thin line."""
+  import cluster_sport_draw as D
+  assert raylib_55_atlas("Inter-SemiBold.ttf", "0123456789.", 200) == ((512, 512), False), "what was seen"
+  assert raylib_55_atlas("Inter-SemiBold.ttf", "0123456789-", 440) == ((2048, 1024), True), "and measured there"
+  for file_name, characters, base in D.FACES.values():
+    assert raylib_55_atlas(file_name, characters, base)[1], (file_name, base)
+
+
+@RENDER
+def test_the_sport_screen_draws_over_the_layout_and_reverse_over_it(renderer_class, monkeypatch):  # noqa: F811
+  renderer = renderer_class()
+  renderer.set_display_layout(3)
+  clock, drawn = [0.0], []
+  renderer._l2_now = lambda: clock[0]
+  step = renderer._draw_ambient_step
+
+  def spy(name, fn):
+    drawn.append(name)
+    step(name, fn)
+  monkeypatch.setattr(renderer, "_draw_ambient_step", spy, raising=False)
+
+  def frames(n, speed=0.0, gas=0.0, brake=True, gear="D", **changes):
+    for _ in range(n):
+      clock[0] += 0.05
+      drawn.clear()
+      state = base_state(speed_kph=speed * 3.6, gear_text=gear, vehicle_info=HudVehicleInfo(engine_rpm=2000.0), **changes)
+      renderer.render_to_png_bytes(replace(state, launch=HudLaunchInput(clock[0], speed, speed == 0.0, gas > 0.0, brake, gas)))
+    return list(drawn)
+
+  try:
+    renderer.open(hidden=True)
+    assert "l3.scene" in frames(5) and "l3.sport" not in drawn
+    kit, fonts = renderer._sp_kit, {key: entry[1].texture.id for key, entry in renderer._l3_fonts.items()}
+    pictures = set(renderer.__dict__.get("_l3_icons", ()))
+    clear = (255, 255, 255, 0)
+    assert len({renderer._sp_figures(str(n), 0.0, 0.0, 264.0, clear, "speed") for n in range(10, 100)}) == 1, "nothing beside it moves"
+    assert set(kit["faces"]) == {"speed", "bold", "lever"} and not kit["borrowed"], "loaded with the driving layout"
+    names = frames(20, gas=0.6)
+    assert "l3.sport" in names and "l3.scene" not in names, "it takes the driving layout's place"
+    assert names[-1] == "l3.alert", "the alert banner stays on top"
+    assert "l3.turn" in names and "l3.route" not in names, "the turn stays, the arrival does not"
+    frames(30, speed=30.0, gas=1.0, brake=False)
+    assert renderer._sp_view.phase == SP.DONE
+    assert {key: entry[1].texture.id for key, entry in renderer._l3_fonts.items()} == fonts, "no font loaded or rebuilt for it"
+    assert set(renderer.__dict__.get("_l3_icons", ())) == pictures and renderer._sp_kit is kit, "nor a picture"
+    names = frames(20, gear="R")
+    assert "l3.reverse" in names and "l3.sport" not in names
+    assert renderer._ambient_step_errors_logged == set()
+  finally:
+    renderer.close()
+  assert not {"_sp_anim", "_sp_kit", "_l3_warm"} & set(renderer.__dict__), "opened again it loads them ahead again"
+
+
+def test_the_two_screens_change_the_same_way():
+  for progress in (0.0, 0.2, 0.5, 0.8, 1.0):
+    a, b = SP.SportView(progress), RV.ReverseView(progress)
+    assert (a.driving, a.alpha) == (b.driving, b.alpha)

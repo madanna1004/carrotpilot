@@ -1,4 +1,6 @@
 """Negotiated ssikssik V3 over USB. Keep WIP-FR's full modeld IPC and legacy USB client."""
+import json
+import logging
 import math
 import time
 
@@ -12,6 +14,8 @@ from jetlink import protocol as P
 from jetlink.client import EngineMissing, JetlinkClient, _as_bytes
 from jetlink.transport.base import LinkError
 
+log = logging.getLogger('carrot.jetlink')
+
 # ssikssik/ssikssik-pilot 35df95efd, jetlink_repo/jetlink/{client,protocol}.py
 NAV_MAP, REUSE_MAP = 1 << 4, 1 << 5
 
@@ -24,9 +28,17 @@ def usb_hello(version, msg_type, obj):
 
 class OrinClient(JetlinkClient):
   orin_v3 = False
+  wanted = None  # sha256 of the model being set up
   _last_map = None
 
   def _dispatch(self, msg):
+    if self.wanted is not None and msg.msg_type == P.Msg.ENGINE_RESP:
+      # The reply to ENGINE_REQ is matched by its number and clears this None. What comes before it is news of the model before,
+      # which the server may still be building or dropping after a new HELLO (start_over).
+      sha = json.loads(bytes(msg.payload)).get('sha256')
+      if self._engine_state is None or sha not in (None, self.wanted):
+        log.warning('ignoring engine state for %s (we want %s)', str(sha)[:16], self.wanted[:16])
+        return
     super()._dispatch(msg)
     if self.orin_v3 and msg.msg_type == P.Msg.ENGINE_RESP and (self._engine_state or {}).get('state') == 'need_upload':
       raise EngineMissing('Jetson requested a local model')
@@ -93,8 +105,59 @@ class Downloads:
 downloads = Downloads()
 
 
+class DownloadFailed(PreparationDeferred):
+  """The model's file did not come. Nothing is wrong with the cable."""
+
+
+def start_over(client):
+  """HELLO again on the same USB session, for another model or another try. Setting the USB up anew instead took the network
+  of the display data with it, and the panel at the Jetson went dark at every model change (2026-12-26)."""
+  client.orin_v3 = False
+  client.wanted = None
+  client.spec = client.last_state = client._engine_state = client._last_map = None
+  peer = client.hello()
+  if not choices.compatible(peer, 'usb'):
+    raise LinkError('The Jetson session did not start over')
+  return peer
+
+
+class Builder:
+  """A choice that the Jetson does not have yet is made ready beside the present model (builder.py), which goes on driving. The
+  server builds it itself only when the builder cannot, for example because this comma cannot log in to the Jetson."""
+  GRACE = 25.  # The manager starts it, and it says every second what it does.
+
+  def __init__(self):
+    self.request, self.asked, self.since, self.done = None, 0., 0., None
+
+  def has(self, request, known=()):
+    # Once it is done the server has the word, also when that does not list the new engine: it builds its own then.
+    if request['id'] == self.done or request['sha'] in known:
+      return False
+    if request['sha'] in choices.held():
+      self.done = request['id']
+      return False
+    now, work = time.monotonic(), choices.work()
+    if request['id'] != self.request or now - self.asked > 5:  # Only asked while parked
+      self.request, self.since = request['id'], now
+    self.asked = now
+    if work.get('request') == request['id']:
+      if work.get('stage') == 'server':
+        return False
+      self.since = now
+    return now - self.since < self.GRACE
+
+
+builder = Builder()
+
+
 def needs_switch():
-  return choices.selection()[1] is not None and choices.parked()
+  request = choices.selection()[1]
+  return request is not None and choices.parked() and not builder.has(request)
+
+
+def cached(peer):
+  held = peer.get('cached_models')
+  return held if isinstance(held, list) else []
 
 
 def wait_for_choice(client, peer, connected, progress):
@@ -102,8 +165,9 @@ def wait_for_choice(client, peer, connected, progress):
   # or a parked window. Never request an unrelated fallback engine.
   while connected():
     approved, pending, _ = choices.selection()
-    held = peer.get('cached_models')
-    known = [peer['loaded'], *(held if isinstance(held, list) else [])]
+    known = [peer['loaded'], *cached(peer)]
+    if pending and choices.parked() and builder.has(pending, known):
+      pending = None
     target = pending or approved
     left = downloads.wait(target['id'], time.monotonic()) if target and target['sha'] not in known else 0.
     if (approved and approved['sha'] == peer['loaded']) or ((pending or approved) and choices.parked() and not left):
@@ -120,7 +184,7 @@ def wait_for_choice(client, peer, connected, progress):
 def prepare_orin(client, peer, connected, progress):
   """Only a parked request may replace the last successfully warmed choice."""
   approved, request, _ = choices.selection()
-  new = request is not None and choices.parked()
+  new = request is not None and choices.parked() and not builder.has(request, [peer.get('loaded'), *cached(peer)])
   target = request if new else approved
   if not target:
     raise PreparationDeferred('Select a V3 Jetson model in web settings while parked')
@@ -152,6 +216,7 @@ def prepare_orin(client, peer, connected, progress):
 
   original = client.t
   client.orin_v3 = True
+  client.wanted = sha
   client._last_map = None
   from openpilot.selfdrive.modeld.jetlink.orin_download import mirror_url, model_file
   mirror = mirror_url()
@@ -171,14 +236,18 @@ def prepare_orin(client, peer, connected, progress):
       check()
       report('verify')
       try:
-        path = model_file(row, check, report, mirror=mirror)
+        with choices.download_lock(check):
+          path = model_file(row, check, report, mirror=mirror)
       except PreparationDeferred:
         if stage in ('mirror', 'download'):
           downloads.fail(target['id'], time.monotonic(), cut=True)
         raise
-      except Exception:
+      except Exception as exc:
         downloads.fail(target['id'], time.monotonic())
-        raise
+        if new:
+          check()
+          choices.save('failed', {**request, 'stage': stage})
+        raise DownloadFailed(f'Download failed: {type(exc).__name__}: {exc}'[:160]) from exc
       downloads.done(target['id'])
       check()
       report('upload', 0.)
@@ -188,7 +257,7 @@ def prepare_orin(client, peer, connected, progress):
       report('build')
       client._await_ready(900)
       spec = client.spec = client._engine_spec(sha, 4, expected_nbytes=row['size'])
-    report('verify')
+    report('load')
     validate_model_spec(spec, orin_v3=True)
     if spec.sha256 != sha:
       raise ValueError('Orin returned another model')

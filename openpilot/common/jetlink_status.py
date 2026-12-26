@@ -82,6 +82,10 @@ def _v3_health(peer, telemetry):
   # The server sends 0.0 when no thermal zone could be read.
   if type(temperature) not in (int, float) or not 0 < temperature <= 150:
     return None
+  return orin_health(temperature)
+
+
+def orin_health(temperature):
   severity = 'error' if temperature >= ORIN_THROTTLE_C else 'warning' if temperature >= ORIN_WARNING_C else 'ok'
   reason = '' if severity == 'ok' else f'Jetson {temperature:.1f}C / throttle {ORIN_THROTTLE_C:.1f}C'
   return {'age_s': 0., 'severity': severity, 'reason': reason, 'temp_c': temperature}
@@ -99,9 +103,10 @@ def _snapshot():
 
 
 def _diagnostics(now, saved, link, model):
-  if not saved.get('peer') and saved.get('state') not in ('connecting', 'loading', 'retrying', 'blocked') and not model.get('active'):
+  slept = link.get('slept') is True and not saved.get('peer')  # Without a word since it was put to sleep, but it is a Jetson.
+  if not saved.get('peer') and saved.get('state') not in ('connecting', 'loading', 'retrying', 'blocked') and not model.get('active') and not slept:
     return None
-  result = {'label': host_label(saved.get('peer'), saved.get('transport', 'usb')), 'state': link.get('state', 'disconnected'),
+  result = {'label': 'jetSON' if slept else host_label(saved.get('peer'), saved.get('transport', 'usb')), 'state': link.get('state', 'disconnected'),
             'severity': 'unknown', 'reason': '', 'addresses': [], 'temp_c': None,
             'active': bool(model.get('active')), 'fresh': False}
   if link.get('state') == 'updating' and result['label'] == 'jetSON':
@@ -116,7 +121,7 @@ def _diagnostics(now, saved, link, model):
   # Keep current model failures/active-session conflicts and stale link state
   # visible; only explicit, fresh absence is quiet.
   if link.get('state') == 'waiting' and not model.get('active') and not model_error:
-    result.update(reason='Host not connected')
+    result.update(reason='Host not connected', asleep=(link.get('preparation') or {}).get('stage') == 'nap')
     return result
   if result['state'] in ('retrying', 'stopped', 'disconnected', 'waiting', 'blocked'):
     result.update(severity='error', reason=str(link.get('error') or 'Host connection unavailable')[:240])

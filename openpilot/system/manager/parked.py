@@ -41,7 +41,7 @@ import json
 import os
 import time
 
-from openpilot.cereal import car
+from openpilot.cereal import car, log
 
 GearShifter = car.CarState.GearShifter
 
@@ -59,7 +59,7 @@ COMPILE_NOW_STOPS = (
   "modeld", "dmonitoringmodeld", "signalcolord",
   "camerad", "encoderd", "stream_encoderd", "carrot_vision_encoderd", "carrot_webrtcd", "loggerd",
   "wayon_camerad", "wayon_encoderd", "wayon_cloud", "wayon_impactd", "wayon_live", "wayon_relay",
-  "carrot_cluster", "carrot_man", "xiaoge_data", "jetson_image",
+  "carrot_cluster", "carrot_man", "xiaoge_data", "jetson_image", "jetson_models",
 )
 BLOCK_PARAM = "InternalModelSwitching"
 EGPU_PARAMS = ("UsbGpuPresent", "UsbGpuActive", "UsbGpuLoading")  # modeld: an eGPU is attached, drives or loads
@@ -212,17 +212,25 @@ class CompileNow:
     return self.active
 
 
+def ignition_heard(sm) -> bool:
+  """A panda says now whether the ignition is on. Without one it reads as off, which is right for jobs on a comma on a desk, but
+  no reason to put a Jetson to sleep."""
+  fresh = all(sm.alive[name] and sm.valid[name] for name in ('pandaStates', 'deviceState'))  # Not valid: a panda did not answer.
+  return bool(fresh and any(ps.pandaType != log.PandaState.PandaType.unknown for ps in sm['pandaStates']))
+
+
 def publish(started: bool, ignition: bool, parked: bool, known: bool = True, path: str | None = None,
-            now: float | None = None, compile_now: bool = False, job: str | None = None, room: bool = False) -> None:
+            now: float | None = None, compile_now: bool = False, job: str | None = None, room: bool = False,
+            heard: bool = False) -> None:
   """Manager, every loop: remember the decision and rewrite the state file (tmpfs, no flash wear). known: deviceState
   has arrived; before that the car is not taken to be off. With the ignition on but not started (booting, too hot)
-  nothing runs."""
+  nothing runs. heard: ignition_heard()."""
   global _allowed
   now = time.monotonic() if now is None else now
   drive = track_drive(started, ignition, now)
   on = bool(started or ignition)
   _allowed = bool(known and (parked or not on))
-  data = {"t": now, "started": bool(started), "ignition": bool(ignition), "parked": bool(parked), "allowed": _allowed,
+  data = {"t": now, "started": bool(started), "ignition": bool(ignition), "ignition_heard": bool(heard), "parked": bool(parked), "allowed": _allowed,
           "after_compile_now": restart_spawns(),
           "drive": drive, "compile_now": bool(compile_now and parked), "job": (job or COMPILE) if compile_now and parked else None,
           "room": bool(room and compile_now and parked)}

@@ -237,7 +237,7 @@ test("the update row checks once by itself and offers only a real difference", a
   const seen = { fresh: true, needed: true, blockers: [], model: "NVIDIA Jetson Orin NX Engineering Reference Developer Kit" };
   const { context, element, log, settle } = page({ replies: [{ ...idle, paired: true }, { ...idle, paired: true, seen }] });
   await settle();
-  assert.deepEqual(log.posts, [{ action: "update-check", confirmed: true }]);
+  assert.deepEqual(log.posts, [{ action: "update-check", confirmed: true, auto: true }]);  // It keeps no Jetson awake.
   assert.equal(element("btnJetsonUpdate").hidden, false);
   assert.equal(element("jetsonUpdateLabel").textContent, "젯슨 새 버전이 있어요");
   assert.equal(element("jetsonUpdateSub").textContent, "Jetson Orin NX");
@@ -254,6 +254,27 @@ test("the update row checks once by itself and offers only a real difference", a
   assert.equal(view({ update: { state: "error", code: "unconfirmed" }, seen: { ...seen, needed: false } }).kind, "current");
 });
 
+test("a sleeping Jetson is not woken just to look for an update", async () => {
+  const { context, element, log, settle } = page({ replies: [{ ...idle, paired: true, asleep: true }] });
+  await settle();
+  assert.deepEqual(log.posts, []);
+  assert.equal(element("btnJetsonUpdate").hidden, false);
+  await context.pressJetsonUpdate();
+  assert.deepEqual(log.posts, [{ action: "update-check", confirmed: true }]);
+});
+
+test("the question before an update says what happens to a sleeping Jetson", async () => {
+  for (const asleep of [false, true]) {
+    const { context, log, settle, words } = page({ replies: [{ ...idle, paired: true, asleep, seen: { fresh: true, needed: true, blockers: [], model: "Orin NX" } }] });
+    await settle();
+    let asked = "";
+    context.appConfirm = async (question) => { asked = question; return true; };
+    await context.pressJetsonUpdate();
+    assert.equal(log.posts.at(-1).action, "update-start");
+    assert.equal(asked, words.jetson_update_confirm + (asleep ? `\n\n${words.jetson_model_asleep_work}` : ""));
+  }
+});
+
 test("a comma that never had a Jetson or its files offers to make the SSD", async () => {
   const { element, log, words, settle, context } = page({ replies: [{ ...idle, image: { state: "none", version: "1", done: 0, total: 3.7e9, stored: 0 } }] });
   await settle();
@@ -268,10 +289,9 @@ test("a comma that never had a Jetson or its files offers to make the SSD", asyn
 });
 
 test("a page that gets no answer keeps the section and says why", async () => {
-  const cases = [["address", 403, false], ["remote", 403, true], ["restart", 404, false], ["answer", 503, false], ["answer", undefined, false]];
-  for (const [reason, status, remote] of cases) {
+  const cases = [["address", 403], ["restart", 404], ["answer", 503], ["answer", undefined]];
+  for (const [reason, status] of cases) {
     const { context, element, log, words, settle } = page({ replies: [Object.assign(new Error("no"), { status })] });
-    context.CARROT_REMOTE_ACCESS = remote;
     await settle();
     assert.equal(element("jetsonSetup").hidden, false, reason);
     assert.equal(element("btnJetsonUpdate").hidden, true, reason);

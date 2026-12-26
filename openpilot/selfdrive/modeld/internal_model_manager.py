@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -35,6 +36,7 @@ COMPILE_TIMEOUT_SECONDS = 45 * 60
 STATUS_INTERVAL_SECONDS = 1.0
 RETRYABLE = {"network", "waiting_offroad", "build", "deferred", "deferred_now", "killed"}
 DEFERRED = {"deferred", "deferred_now"}
+GONE = re.compile(r"HTTP Error 4(0[1-7]|10)")   # the server's own no, "unavailable": asking again every 30 s would not change it
 # In P with the ignition on the driving processes hold their memory (measured onroad: about 0.9-1.4 GB available on a
 # comma 4, 0.6-0.9 GB on a comma 3X). Compiling takes about 770 MB more at its peak (RDF on a comma 4, 2026-12-17), and
 # selfdrived raises Low Memory below about 360 MB (90% used). So with the ignition on the work stops below
@@ -230,6 +232,8 @@ class Manager:
     self.retry_at: dict[int, float] = {}
     self.killed: dict[int, int] = {}
     self.drop_base: float | None = None
+    self.ahead: tuple[im.InternalModel, int] | None = None  # working on one of the list, and the selection it began beside
+    self.adopted: dict[int, int] = {}   # its own token -> that of the selection, once it is selected while it is worked on
 
   # --- state -----------------------------------------------------------------------------------------------
   @property
@@ -285,6 +289,16 @@ class Manager:
       raise Stop()
     if not self.allowed():
       raise StepError("waiting_offroad", "driving")
+    if self.ahead:
+      model, token = self.ahead
+      selected = im.request_token()
+      if selected != token and im.requested_model().id == model.id:
+        self.ahead = None   # selected meanwhile: what was begun goes on for the selection
+        self.adopted = {-im.CATALOG.index(model): selected}
+        im.write_json(im.status_path(), {**im.read_json(im.ahead_status_path()), "token": selected})
+        im.write_json(im.ahead_status_path(), {})   # nobody compiles for the list any more
+      elif selected != token or im.ahead().get(model.id) != "":
+        raise StepError("replaced", "another model was selected, or this one is not wanted any more")
     if self.onroad():
       mb = available_mb()
       if mb is not None and mb < PARKED_MIN_AVAILABLE_MB:
@@ -309,9 +323,11 @@ class Manager:
     if not force and now - self.last_status_write < STATUS_INTERVAL_SECONDS:
       return
     self.last_status_write = now
-    previous = im.read_json(im.status_path())
+    token = self.adopted.get(token, token)
+    path = im.ahead_status_path() if self.ahead else im.status_path()
+    previous = im.read_json(path)
     started = previous.get("started_at") if previous.get("token") == token and previous.get("phase") == phase else None
-    im.write_json(im.status_path(), {
+    im.write_json(path, {
       "model_id": model.id, "sha256": model.sha256, "token": token, "phase": phase,
       "started_at": started or time.time(), "updated_at": time.time(), **extra,
     })
@@ -349,9 +365,9 @@ class Manager:
         raise StepError("sha", text) from e
       if getattr(e, "errno", None) == 28 or "not enough free space" in text:
         raise StepError("storage", text) from e
-      raise StepError("network", text) from e
+      raise StepError("unavailable" if GONE.search(text) else "network", text) from e
     except Exception as e:
-      raise StepError("network", str(e)) from e
+      raise StepError("unavailable" if GONE.search(str(e)) else "network", str(e)) from e
     if patch is not None:
       self.check_continue()
       self.status(model, token, "verifying", downloaded_bytes=manifest.size, total_bytes=manifest.size)
@@ -488,7 +504,7 @@ class Manager:
       raise StepError("compile", f"compiled model missing: {e}") from e
     os.replace(tmp, out)
     im.write_json(im.compiled_path(model), {
-      "sha256": model.sha256, "stamp": stamp, "cameras": [[w, h] for w, h in self.cameras],
+      "sha256": model.sha256, "stamp": stamp, "inputs": im.compile_inputs(stamp), "cameras": [[w, h] for w, h in self.cameras],
       "pkl_size": out.stat().st_size, "compiled_at": time.time(), "seconds": round(time.monotonic() - started, 1),
     })
 
@@ -522,15 +538,20 @@ class Manager:
       if im.read_json(im.status_path()).get("phase") != "stock":
         im.write_json(im.status_path(), {"model_id": model.id, "sha256": model.sha256, "token": token, "phase": "stock",
                                          "updated_at": time.time()})
+      self.prepare_ahead(im.current_build_stamp())
       return
     stamp = im.current_build_stamp()
     if stamp and all(im.artifact_problem(model, w, h, stamp) is None for w, h in self.cameras):
       if im.read_json(im.status_path()).get("phase") != "ready" or im.read_json(im.status_path()).get("token") != token:
         self.status(model, token, "ready")
+      if model.id in im.ahead():
+        im.set_ahead(model, None)
+      self.prepare_ahead(stamp)
       return
     previous = im.read_json(im.status_path())
     if previous.get("token") == token and previous.get("phase") == "error":
       if previous.get("error_code") not in RETRYABLE:
+        self.prepare_ahead(stamp)
         return
       if time.monotonic() < self.retry_at.get(token, 0) and not (boost and previous.get("error_code") in DEFERRED):
         return
@@ -555,13 +576,72 @@ class Manager:
     except StepError as e:
       self.retry_at[token] = time.monotonic() + NETWORK_RETRY_SECONDS
       self.status(model, token, "error", error_code=e.code, detail=e.detail[:500])
+      if e.code not in RETRYABLE and im.ahead().get(model.id) == "":
+        im.set_ahead(model, e.code)   # it was on the list as well, and would be tried again from there
+
+  def prepare_ahead(self, stamp: str) -> None:
+    """The selected model is ready: go on with one that was asked for ahead of time. It ends at once for a new selection."""
+    for number, model in enumerate(im.CATALOG):
+      problem = im.ahead().get(model.id)
+      if problem != "" or not stamp or time.monotonic() < self.retry_at.get(-number, 0):
+        continue
+      if all(im.artifact_problem(model, w, h, stamp) is None for w, h in self.cameras):
+        im.set_ahead(model, None)
+        continue
+      later = self.deferred()
+      if later and im.onnx_path(model).is_file():
+        continue   # downloaded; the compile waits for the next drive or the ignition off
+      self.ahead, self.adopted = (model, im.request_token()), {}
+      try:
+        self.check_continue()
+        path = self.download(model, -number)
+        self.validate(model, -number, path)
+        self.check_continue()
+        if later:
+          raise StepError("deferred", "waiting for the next drive or the ignition off")
+        self.compile(model, -number, path, stamp)
+        im.set_ahead(model, None)
+        self.status(model, -number, "ready")
+      except StepError as e:
+        if e.code in RETRYABLE:
+          self.retry_at[self.adopted.get(-number, -number)] = time.monotonic() + NETWORK_RETRY_SECONDS
+        elif e.code != "replaced":
+          im.set_ahead(model, e.code)
+        self.status(model, -number, "error", error_code=e.code, detail=e.detail[:500])
+      finally:
+        self.ahead, self.adopted = None, {}
+      return
+
+  def adopt_compiled(self) -> None:
+    """Models compiled before "inputs" was written (2026-12-26) name only the whole modeld folder of their build. They stay good
+    when none of the compiler's files in it changed since; those outside of it never did."""
+    stamp = im.current_build_stamp()
+    names = [name.rpartition("/")[2] for name in im.COMPILE_INPUTS if name.startswith("selfdrive/modeld/")]
+
+    def files(tree: str) -> str:
+      return subprocess.run(["git", "ls-tree", tree, *names], cwd=im.SOURCES.parent, capture_output=True, text=True,
+                            timeout=20, check=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).stdout
+
+    for model in im.CATALOG:
+      compiled = im.read_json(im.compiled_path(model))
+      old, new = str(compiled.get("stamp") or "").split(":"), stamp.split(":")
+      if "inputs" in compiled or len(old) < 3 or len(new) < 3 or old[1:3] != new[1:3]:
+        continue
+      try:
+        same = old[0] == new[0] or files(old[0]) == files(new[0]) != ""
+      except (OSError, subprocess.SubprocessError):
+        continue   # git no longer has that build: it is compiled again
+      if same:
+        im.write_json(im.compiled_path(model), {**compiled, "inputs": im.compile_inputs(stamp)})
 
   def mark_paused(self) -> None:
     """Stopped mid-work (the manager stops this process when the car leaves P): say it resumes when parked."""
-    status = im.read_json(im.status_path())
-    model = im.find(status.get("model_id"))
-    if model is not None and status.get("phase") in ("downloading", "verifying", "validating", "compiling"):
-      self.status(model, int(status.get("token") or 0), "error", error_code="waiting_offroad", detail="stopped")
+    for ahead, path in ((False, im.status_path()), (True, im.ahead_status_path())):
+      status = im.read_json(path)
+      model = im.find(status.get("model_id"))
+      if model is not None and status.get("phase") in ("downloading", "verifying", "validating", "compiling"):
+        self.ahead = (model, 0) if ahead else None
+        self.status(model, int(status.get("token") or 0), "error", error_code="waiting_offroad", detail="stopped")
 
   def run(self) -> None:
     try:
@@ -583,6 +663,10 @@ def main() -> None:
   except Exception as e:   # the stock model or the earlier selection stays
     print(f"internal_model_manager: default model rollout failed: {e}", flush=True)
   manager = Manager(read_state)
+  try:
+    manager.adopt_compiled()
+  except Exception as e:   # they are compiled again
+    print(f"internal_model_manager: models of the last build: {e}", flush=True)
 
   def stop(_signum, _frame):
     # Leave at once wherever this lands (a sleep, a stalled download read, hashing): the manager does not wait for
