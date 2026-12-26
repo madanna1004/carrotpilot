@@ -6,9 +6,11 @@ import pyray as rl
 from openpilot.selfdrive.ui.onroad.v10_nui import draw as d
 from openpilot.selfdrive.ui.onroad.v10_nui import state as s
 from openpilot.selfdrive.ui.onroad.v10_nui.alerts import NuiAlerts
+from openpilot.selfdrive.ui.onroad.v10_nui.clock import NuiClock
 from openpilot.selfdrive.ui.onroad.v10_nui.driver_monitor import NuiDriverMonitor
 from openpilot.selfdrive.ui.onroad.v10_nui.hud import NuiHud
 from openpilot.selfdrive.ui.onroad.v10_nui.model import NuiModel
+from openpilot.selfdrive.ui.onroad.v10_nui.navi_card import NuiNaviCard
 
 CHROME_GRADIENT = ((0.0, (0x0E, 0x1C, 0x29, 0x34)), (0.30, (0x12, 0x2A, 0x3B, 0x18)), (1.0, (0x12, 0x2A, 0x3B, 0x00)))
 FOOTER_GRADIENT = ((0.0, (0x05, 0x09, 0x0F, 0x00)), (0.35, (0x05, 0x09, 0x0F, 0x34)), (0.72, (0x05, 0x09, 0x0F, 0x92)),
@@ -44,10 +46,12 @@ class NuiOnroad:
   def __init__(self, params):
     self.model = NuiModel(params)
     self.hud = NuiHud(params)
+    self.clock = NuiClock(params)
+    self.navi_card = NuiNaviCard()
     self.dm = NuiDriverMonitor()
     self.alerts = NuiAlerts()
     # Decode icons and bake glows one per frame from the first frame on, instead of at first use mid-drive.
-    self._prewarm = (self.hud.prewarm_steps() + self.alerts.prewarm_steps() + self.dm.prewarm_steps() +
+    self._prewarm = (self.hud.prewarm_steps() + self.alerts.prewarm_steps() + self.dm.prewarm_steps() + self.navi_card.prewarm_steps() +
                      [lambda n=n: d.bake_radial_glow(*blindspot_icon(n)[1:]) for n in ("blindspot_left", "blindspot_right")] +
                      [lambda: d.bake_rounded_corner(SCREEN_CORNER_RADIUS, SCREEN_CORNER_COLOR)])
 
@@ -68,6 +72,8 @@ class NuiOnroad:
   def reset(self) -> None:
     """Back from another NewUi value: drop timers and smoothing that kept running only while this was drawn."""
     self.hud.reset()
+    self.clock.reset()
+    self.navi_card.reset()
     self.alerts.reset()
     self.model.reset()
 
@@ -105,12 +111,17 @@ class NuiOnroad:
 
     t = time.monotonic()
     self.hud.update(sm, ui.started_frame, status, ui.is_metric, now)
-    self.hud.draw(rect)
+    alert = self.alerts.get_alert(sm, ui.started_frame, ui.started_time, now)
+    self.hud.draw(rect, top=not self.alerts.covers_center(alert))
+    self.clock.update(now)
+    self.clock.draw(rect)
+    self.navi_card.update(sm, ui.started_frame, ui.is_metric)
+    if not self.alerts.covers_hud(alert):  # an alert box would cover half of it
+      self.navi_card.draw(rect)
     self._draw_blindspots(rect, sm, ui.started_frame)
     timings['hud'] = (time.monotonic() - t) * 1000.0
 
     t = time.monotonic()
-    alert = self.alerts.get_alert(sm, ui.started_frame, ui.started_time, now)
     self.alerts.render(rect, alert, now)
     timings['alert'] = (time.monotonic() - t) * 1000.0
     return timings

@@ -126,6 +126,11 @@ class NuiAlerts:
     """True when an alert is drawn (DM hides under any visible alert)."""
     return alert is not None and s.alert_kind(alert.alert_type) != s.ALERT_STEER_SATURATED and layout_size(alert) != SIZE_NONE
 
+  def covers_center(self, alert: NuiAlert | None) -> bool:
+    """True when the alert fills the screen or draws its icon in the middle, over the speeds at the top."""
+    return self.covers_hud(alert) and (layout_size(alert) == SIZE_FULL or s.alert_kind(alert.alert_type) in
+                                       (s.ALERT_COLLISION, s.ALERT_LANE_DEPARTURE, s.ALERT_RESUME_REQUIRED))
+
   def render(self, rect: rl.Rectangle, alert: NuiAlert | None, now: float | None = None) -> None:
     now = time.monotonic() if now is None else now
     kind = s.alert_kind(alert.alert_type) if alert is not None else s.ALERT_NORMAL

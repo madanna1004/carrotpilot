@@ -6,6 +6,7 @@ are produced by preview_tici_new_ui.py.
 import ast
 import importlib
 import sys
+import time
 from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -150,7 +151,7 @@ def test_gap_change_highlight_is_on_or_off():
   assert not s.gap_change_active(s.GAP_HIGHLIGHT_S)
 
 
-def test_hud_gap_icon_grows_on_a_change_without_covering_nav(nui):
+def test_hud_gap_icon_grows_on_a_change_away_from_the_state_icon(nui):
   H = nui.m["hud"]
   hud = H.NuiHud(nui.params)
   sm = make_sm()
@@ -170,11 +171,9 @@ def test_hud_gap_icon_grows_on_a_change_without_covering_nav(nui):
     icon = nui.calls[icons[-1]][3]
     assert (icon[2], icon[3]) == (H.GAP_POP_TEXTURE if big else (H.GAP_ICON_WIDTH, H.GAP_ICON_HEIGHT))
     if big:
-      assert icon[1] == gy and icon[0] + icon[2] == gx + gw            # top and right edges stay put
-      nav = [c for c in nui.calls if c[0] == "draw_rectangle_rounded" and c[1].width == H.NAV_BADGE_WIDTH][-1][1]
-      assert nav.y + nav.height <= icon[1]                             # NAV stays clear above it
-      nav_text = [i for i, c in enumerate(nui.calls) if c[0] == "draw_text_ex" and c[2] == "NAV"][-1]
-      assert nav_text > icons[-1]                                      # NAV drawn on top of the halo
+      assert icon[0] + icon[2] == gx + gw and icon[1] + icon[3] / 2 == gy + gh / 2   # right edge and middle stay put
+      lfa = [c for c in nui.calls if c[0] == "draw_texture_pro" and c[1].path.endswith("lfa.png")][-1][3]
+      assert icon[0] + icon[2] < lfa[0]
 
 
 def test_nav_badge_colour():
@@ -231,7 +230,7 @@ def make_sm():
   ds = log.DriverStateV2.new_message(frameId=10)
   ds.leftDriverData.faceOrientation = [0.0, 0.2, 0.0]
   return SM(carState=cs, selfdriveState=ss, carControl=cc, controlsState=log.ControlsState.new_message(),
-            carrotMan=log.Event.new_message().init("carrotMan"),
+            carrotMan=log.Event.new_message().init("carrotMan"), carrotNavi=log.Event.new_message().init("carrotNavi"),
             modelV2=model, liveCalibration=calib, carParams=car.CarParams.new_message(openpilotLongitudinalControl=True),
             radarState=log.RadarState.new_message(), longitudinalPlan=log.LongitudinalPlan.new_message(allowThrottle=True),
             driverMonitoringState=dm, driverStateV2=ds)
@@ -283,6 +282,8 @@ def nui(monkeypatch):
                                               ASSETS_DIR=Path("/assets"), TextAlignment=NS(CENTER=1),
                                               TextAlignmentVertical=NS(TOP=0)),
     "openpilot.system.ui.lib.text_measure": NS(measure_text_cached=lambda f, t, size, spacing=0: rl.Vector2(len(t) * size / 2, size)),
+    "openpilot.system.ui.lib.text_draw": NS(draw_text_ui_style=lambda text, x, y, size, color, font=None, **kw:
+                                            calls.append(("draw_text_ex", font, text, rl.Vector2(x, y), size, 0, color))),
     "openpilot.system.ui.widgets.label": NS(Label=Label),
     "openpilot.system.ui.lib.multilang": NS(tr=lambda text: text),
     "openpilot.system.ui.lib.shader_polygon": NS(draw_polygon=draw_polygon, Gradient=Gradient),
@@ -301,7 +302,7 @@ def nui(monkeypatch):
   for name in [m for m in sys.modules if m.startswith("openpilot.selfdrive.ui.onroad.v10_nui.") and not m.endswith(".state")]:
     monkeypatch.delitem(sys.modules, name)
   modules = {name: importlib.import_module(f"openpilot.selfdrive.ui.onroad.v10_nui.{name}")
-             for name in ("draw", "hud", "model", "alerts", "driver_monitor", "view")}
+             for name in ("draw", "top_speed", "hud", "model", "alerts", "driver_monitor", "clock", "navi_card", "view")}
   for name in modules:
     monkeypatch.delitem(sys.modules, f"openpilot.selfdrive.ui.onroad.v10_nui.{name}")
   monkeypatch.setattr(modules["draw"], "blink_ms", lambda: 0)  # every blink in its visible phase
@@ -333,10 +334,10 @@ def test_hud_engaged_layout(nui):
   hud.update(sm, STARTED, s.STATUS_ENGAGED, True, 100.0)
   assert (hud.speed, hud.set_speed, hud.gap_level, hud.steering_angle) == (pytest.approx(72.0), 100.0, 2, -12.0)
   hud.draw(nui.rect)
-  assert texts(nui.calls) == ["SET", "100", "72", "KM/H"]
+  assert texts(nui.calls) == ["72", "KM/H", "SET", "100"]
   assert textures(nui.calls) == ["gap2.png", "gap2.png", "baked:glow", "lfa.png", "steeringwheel.png"]
   wheel = [c for c in nui.calls if c[0] == "draw_texture_pro"][-1]
-  assert wheel[3] == (2160 - 104 - 78, 1080 - 96 - 78, 150, 150) and wheel[5] == -12.0
+  assert wheel[3] == (2160 - 104 - 78, 62 + 78, 150, 150) and wheel[5] == -12.0   # top right
   assert not any(c[0] == "rl_begin" for c in nui.calls)  # glows are baked textures, not per-frame triangles
 
 
@@ -411,6 +412,8 @@ def test_hud_deceleration_badge_shows_reason_and_target(nui):
   assert hud.deceleration.state.source == 'route' and hud.deceleration.state.phase == 'decelerating'
   hud.draw(nui.rect)
   assert "ROUTE 45" in texts(nui.calls)
+  badge = [c[1] for c in nui.calls if c[0] == "draw_rectangle_rounded" and c[1].height == nui.m["hud"].DECEL_BADGE_HEIGHT][-1]
+  assert badge.x == 290 and badge.y > 1080 * 0.8   # bottom left, right of the driver monitor
   # a camera ahead that is not applied yet: white, with the camera speed
   nui.calls.clear()
   hud.update(decel_sm('road', 110, 'cam', 120, 60, 600), STARTED, s.STATUS_ENGAGED, True, 101.0)
@@ -463,6 +466,8 @@ def test_hud_override_signals_and_steer_limit(nui):
   assert lfa[-1] == nui.rl.Color(*s.OVERRIDE_BLUE)
   wheel = [c for c in nui.calls if c[0] == "draw_texture_pro"][-1]
   assert wheel[1].width == 178
+  x, y, w, h = next(c for c in nui.calls if c[0] == "draw_texture_pro" and c[1].path.endswith("warning.png"))[3]
+  assert 290 < x < 600 and y > 1080 * 0.7 and w == h == 76   # bottom left, beside the badges
 
 
 def test_dm_hides_under_alerts_and_drops_stale_pose(nui):
@@ -590,6 +595,10 @@ def test_model_lead_relative_speed_at_the_box_top_right(nui, show_path_end):
   lead_box = model._lead_boxes[0]
   assert label.x >= lead_box.x + lead_box.width / 2  # right of the box
   assert label.y <= lead_box.y - lead_box.width * 0.5  # near its top
+  distance = next(c for c in nui.calls if c[0] == "draw_text_ex" and c[2] == "30 m" and c[-1].a == 255)
+  speed = next(c for c in nui.calls if c[0] == "draw_text_ex" and c[2] == "-20 km/h" and c[-1].a == 255)
+  assert distance[4] == 1.5 * speed[4] and distance[3].y + distance[4] <= speed[3].y + 6   # larger, over the speed
+  assert label.x <= distance[3].x and distance[3].x + len("30 m") * distance[4] / 2 <= label.x + label.width
 
 
 @pytest.mark.parametrize("v_rel_kph,expected", [(9, ("+9 km/h", (127, 246, 165))), (0.4, ("0 km/h", (235, 238, 240)))])
@@ -620,6 +629,198 @@ def test_model_lead_relative_speed_toggle_and_disengaged(nui):
   sm["carControl"].latActive = sm["carControl"].longActive = False
   model.draw(nui.rect, sm, s.STATUS_DISENGAGED, STARTED, 10.05)
   assert _lead_speed_texts(nui) == []  # hidden with the lead boxes while disengaged
+
+
+@pytest.mark.parametrize("mode,expected", [(0, []), (1, ["18:03", "12-26(토)"]), (2, ["18:03"]), (3, ["12-26(토)"])])
+def test_clock_follows_show_date_time(nui, mode, expected):
+  nui.params.get_int = lambda key: {"ShowDateTime": mode}.get(key, 0)
+  clock = nui.m["clock"].NuiClock(nui.params)
+  clock.update(10.0, time.strptime("2026-12-26 18:03", "%Y-%m-%d %H:%M"))
+  clock.draw(nui.rect)
+  drawn = [c for c in nui.calls if c[0] == "draw_text_ex" and c[-1] == nui.rl.WHITE]
+  assert [c[2] for c in drawn] == expected
+  for c in drawn:  # top left, clear of the left blind-spot icon below it
+    assert c[3].x >= nui.rect.x + 40 and c[3].x + len(c[2]) * c[4] / 2 < nui.rect.x + 560
+    assert c[3].y + c[4] < nui.rect.y + 330
+
+
+def test_clock_is_read_once_a_second_and_hidden_without_a_valid_time(nui, monkeypatch):
+  reads = []
+  nui.params.get_int = lambda key: reads.append(key) or 1
+  clock = nui.m["clock"].NuiClock(nui.params)
+  wall = time.strptime("2026-12-26 18:03", "%Y-%m-%d %H:%M")
+  for now in (10.0, 10.05, 10.9):
+    clock.update(now, wall)
+  assert reads == ["ShowDateTime"]
+  monkeypatch.setattr(nui.m["clock"], "system_time_valid", lambda: False)
+  clock.update(11.1)
+  assert (clock.time_text, clock.date_text) == ("", "")
+
+
+def test_lead_distance_is_smooth_and_follows_a_new_lead():
+  from openpilot.selfdrive.ui.lead_info import DistanceFilter
+  shown = DistanceFilter()
+  assert shown.step(30.0, 0.0, 1, 10.0) == 30.0
+  assert 30.0 < shown.step(32.0, 0.0, 1, 10.05) < 30.7     # one jumpy sample hardly moves it
+  assert shown.step(12.0, 0.0, 2, 10.10) == 12.0           # another car: its own distance at once
+  closing, now = DistanceFilter(), 0.0
+  for i in range(60):                                      # 10 m/s closing in: no lag behind the real distance
+    now = i * 0.05
+    value = closing.step(60.0 - 10.0 * now, -10.0, 1, now)
+  assert value == pytest.approx(60.0 - 10.0 * now, abs=0.3)
+
+
+@pytest.mark.parametrize(("kind", "distance", "limit", "expected"), [
+  (1, 320, 50, (50, 320, False)), (1, 1000, 80, (80, 1000, False)), (1, 1001, 80, None),   # a camera: from 1 km
+  (4, 5400, 100, (100, 5400, True)),                                                       # a section: while it runs
+  (-1, 0, 0, None), (1, 0, 50, None), (1, 300, 0, None), (1, 300, 250, None), (22, 100, 30, None)])   # 22: a speed bump
+def test_speed_camera_ahead(kind, distance, limit, expected):
+  assert s.speed_camera_ahead(kind, distance, limit) == expected
+
+
+def test_camera_ring_colour_and_distance_text():
+  assert s.camera_ring_color(42, 50, 0) == s.RING_RED and s.camera_ring_color(43, 50, 0) == s.RING_AMBER == s.camera_ring_color(50, 50, 0)
+  assert s.camera_ring_color(51, 50, 0)[:3] == (255, 40, 40) and s.camera_ring_color(51, 50, 0)[3] > s.camera_ring_color(51, 50, 248)[3]
+  assert (s.camera_distance_text(320, True), s.camera_distance_text(2400, True), s.camera_distance_text(100, False)) == ("320m", "2.4km", "328ft")
+
+
+def test_speeds_and_camera_sit_at_the_top_centre(nui):
+  hud = nui.m["hud"].NuiHud(nui.params)
+  sm = make_sm()
+  cm = sm['carrotMan']
+  cm.sdiType, cm.sdiDist, cm.sdiSpeedLimit = 1, 320, 80
+  hud.update(sm, STARTED, s.STATUS_ENGAGED, True, 100.0)
+  hud.draw(nui.rect)
+  at = {c[2]: c[3] for c in nui.calls if c[0] == "draw_text_ex"}
+  assert at["72"].x < 1080 < at["SET"].x == at["100"].x and at["72"].y < 200 and at["100"].y < 200
+  assert "80" in at and at["320m"].y > at["72"].y + 100 and "과속 카메라" in at
+  for text, position in at.items():      # clear of the clock at the left and the wheel at the right
+    if position.y < 450:
+      assert 600 < position.x < 1500, text
+  for name in ("valid", "alive"):        # an old camera says nothing about the road ahead now
+    getattr(sm, name)['carrotMan'] = False
+    hud.update(sm, STARTED, s.STATUS_ENGAGED, True, 100.1)
+    assert hud.camera is None
+    getattr(sm, name)['carrotMan'] = True
+  nui.calls.clear()
+  hud.draw(nui.rect, top=False)          # an alert icon fills the middle of the screen
+  assert not {"72", "SET", "100"} & set(texts(nui.calls))
+
+
+def test_no_set_speed_shows_a_dash(nui):
+  hud = nui.m["hud"].NuiHud(nui.params)
+  sm = make_sm()
+  sm['carState'].vCruiseCluster = 255.0
+  hud.update(sm, STARTED, s.STATUS_DISENGAGED, True, 100.0)
+  hud.draw(nui.rect)
+  assert texts(nui.calls)[:4] == ["72", "KM/H", "SET", "–"]
+
+
+def test_which_alerts_cover_the_top_centre(nui):
+  A, alerts = nui.m["alerts"].NuiAlert, nui.m["alerts"].NuiAlerts()
+  for kind, size in (("fcw/permanent", 3), ("ldw/permanent", 1), ("resumeRequired/warning", 1), ("leadDeparting/permanent", 1), ("x/immediateDisable", 3)):
+    assert alerts.covers_center(A("a", "b", kind, size, 1)), kind
+  for alert in (None, A("a", "", "greenLight/permanent", 1, 0), A("a", "b", "x/warning", 2, 1), A("a", "", "steerSaturated/warning", 1, 1)):
+    assert not alerts.covers_center(alert)
+
+
+def guide(cm, info=1, code=12, distance=320, text="교차로", next_code=13, gap=30):
+  cm.activeCarrot, cm.xTurnInfo, cm.nTBTTurnType, cm.xDistToTurn, cm.szTBTMainText = 2, info, code, distance, text
+  cm.nGoPosDist, cm.nGoPosTime, cm.nTBTTurnTypeNext, cm.nTBTDistNext = 6200, 740, next_code, gap
+
+
+WALL = time.mktime(time.strptime("2026-12-26 19:47", "%Y-%m-%d %H:%M"))
+
+
+def test_navi_card_shows_the_next_maneuver_at_the_bottom_right(nui):
+  card = nui.m["navi_card"].NuiNaviCard()
+  sm = make_sm()
+  card.update(sm, STARTED, True)
+  card.draw(nui.rect, WALL)
+  assert card.guidance is None and nui.calls == []           # no route: nothing
+  guide(sm['carrotMan'])
+  card.update(sm, STARTED, True)
+  card.draw(nui.rect, WALL)
+  assert texts(nui.calls) == ["325 m", "교차로", "12분(19:59)", "6.2 km", "다음", "30 m"]
+  assert textures(nui.calls) == ["12.png", "12.png", "13.png", "13.png"]   # each with its shadow
+  frame = next(c[1] for c in nui.calls if c[0] == "draw_rectangle_rounded_lines_ex")
+  assert frame.x + frame.width == 2160 - 40 and frame.y + frame.height == 1080 - 40 and frame.x > 1080 + 330   # clear of the right turn signal
+  for c in nui.calls:
+    if c[0] == "draw_text_ex":
+      assert frame.x < c[3].x and c[3].x + len(c[2]) * c[4] / 2 <= frame.x + frame.width and c[3].y >= frame.y
+  sm.alive['carrotMan'] = False
+  card.update(sm, STARTED, True)
+  assert card.guidance is None
+
+
+def test_navi_card_width_does_not_follow_the_digits(nui):
+  card = nui.m["navi_card"].NuiNaviCard()
+  sm, widths = make_sm(), set()
+  for distance in (480, 455, 311, 111):
+    guide(sm['carrotMan'], distance=distance)
+    card.update(sm, STARTED, True)
+    nui.calls.clear()
+    card.draw(nui.rect, WALL)
+    widths.add(next(c[1].width for c in nui.calls if c[0] == "draw_rectangle_rounded_lines_ex"))
+  assert len(widths) == 1
+
+
+@pytest.mark.parametrize("width", [2160, 1860])   # 1860: the side menu is open
+def test_navi_card_cuts_a_long_name_and_keeps_its_place(nui, width):
+  card = nui.m["navi_card"].NuiNaviCard()
+  sm = make_sm()
+  guide(sm['carrotMan'], text="서해안고속도로 목포 방면 오른쪽 고속도로 출구")
+  card.update(sm, STARTED, True)
+  rect = nui.rl.Rectangle(2160 - width, 0, width, 1080)
+  card.draw(rect, WALL)
+  assert texts(nui.calls)[1].startswith("서해안") and texts(nui.calls)[1].endswith("…")
+  frame = next(c[1] for c in nui.calls if c[0] == "draw_rectangle_rounded_lines_ex")
+  assert frame.x >= rect.x + width / 2 + 258 + 72           # the right turn signal's outer edge
+  assert all(frame.x < c[3].x and c[3].x + len(c[2]) * c[4] / 2 <= frame.x + frame.width for c in nui.calls if c[0] == "draw_text_ex")
+
+
+def test_navi_card_takes_the_phone_distance_for_a_code_without_a_coarse_turn(nui):
+  N, sm = nui.m["navi_card"], make_sm()
+  card, navi = N.NuiNaviCard(), sm['carrotNavi']
+  guide(sm['carrotMan'], info=-1, code=18, distance=0, text="2시 방향 우회전", next_code=-1)
+  card.update(sm, STARTED, True)
+  assert card.guidance is None
+  navi.connected, navi.guidanceCurrent.meta.present = True, True
+  navi.guidanceCurrent.turnType, navi.guidanceCurrent.distanceM = 18, 415
+  card.update(sm, STARTED, True)
+  assert (card.guidance.distance_m, card.guidance.icon, card.guidance.next_icon) == (415, 18, -1)
+  navi.guidanceCurrent.turnType = 12                         # already another maneuver
+  card.update(sm, STARTED, True)
+  assert card.guidance is None
+
+
+def test_navi_card_icons_texts_and_tables(nui):
+  N = nui.m["navi_card"]
+  assert N.icon_code(12, 1) == 12 and N.icon_code(12, 2) == 13 and N.icon_code(9999, 4) == 18 and N.icon_code(9999, -1) == -1
+  assert [N.distance_text(m, True) for m in (4, 57, 320, 730, 980, 1240, 146200)] == ["10 m", "60 m", "325 m", "750 m", "1.0 km", "1.2 km", "146 km"]
+  assert N.distance_text(5, False) == "50 ft" and N.distance_text(100, False) == "350 ft" and N.distance_text(3000, False) == "1.9 mi"
+  assert (N.time_text(0, WALL), N.time_text(30, None), N.time_text(740, WALL)) == ("", "1분", "12분(19:59)")
+  assets = UI_DIR.parent / "carrot" / "cluster" / "assets"
+  for folder in ("tbt", "tbt_next"):
+    assert {int(p.stem) for p in (assets / folder / "dark").glob("*.png")} == N.ICON_CODES
+  tree = ast.parse((UI_DIR.parent / "carrot" / "cluster" / "cluster_layout2.py").read_text(encoding="utf-8"))
+  hud = {n.targets[0].id: n.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)}
+  for ours, theirs in ((N.COARSE, "TBT_COARSE"), (N.COARSE_ICONS, "COARSE_ICONS")):   # the external HUD's rules
+    assert ours == eval(compile(ast.Expression(hud[theirs]), "cluster_layout2.py", "eval")), theirs
+
+
+def test_navi_card_hides_under_an_alert_box(nui):
+  view = nui.m["view"].NuiOnroad(nui.params)
+  sm = make_sm()
+  guide(sm['carrotMan'])
+  ui = NS(sm=sm, status=s.STATUS_ENGAGED, started_frame=STARTED, started_time=0.0, is_metric=True)
+  view.render(nui.rect, ui, draw_model=False, now=50.1)
+  assert "교차로" in texts(nui.calls)
+  ss = sm["selfdriveState"]
+  ss.alertType, ss.alertSize, ss.alertText1 = "greenLight/permanent", "small", "초록불로 바뀌었어요"
+  nui.calls.clear()
+  view.render(nui.rect, ui, draw_model=False, now=50.2)
+  assert "교차로" not in texts(nui.calls) and "72" in texts(nui.calls)
 
 
 def test_model_skips_without_camera_transform(nui):
@@ -851,11 +1052,15 @@ def test_prewarm_covers_every_texture_the_screen_can_draw(nui):
                 nui.m["alerts"].NuiAlert("앞차가 출발했어요", "", "leadDeparting/permanent", 1, 0)):
     alerts.render(nui.rect, alert, 10.0)
   view.draw_screen_corners(nui.rect)
+  card, N = view.navi_card, nui.m["navi_card"]
+  for code in sorted(N.ICON_CODES):
+    card.guidance = N.Guidance(320, code, "교차로", 6200, 740, code, 30)
+    card.draw(nui.rect, 1_700_000_000.0)
   drawn = set(nui.requests)
   assert drawn and drawn <= warmed, drawn - warmed
 
 
-@pytest.mark.parametrize("name", ["state", "draw", "hud", "model", "driver_monitor"])
+@pytest.mark.parametrize("name", ["state", "draw", "top_speed", "hud", "model", "driver_monitor", "clock", "navi_card"])
 def test_modules_import_with_the_real_pyray(name, monkeypatch):
   """pyray's types are functions, so e.g. `rl.Texture | None` in a signature only fails with the real library."""
   pytest.importorskip("pyray")

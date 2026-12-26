@@ -6,6 +6,7 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.onroad.v10_nui.state import RGBA, clamp
 from openpilot.system.ui.lib.application import ASSETS_DIR, gui_app
+from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 ICON_DIR = "icons/v10_nui"
@@ -14,6 +15,8 @@ DM_DIR = "icons_mici/onroad/driver_monitoring"
 LEFT, CENTER, RIGHT = "left", "center", "right"
 GLOW_DOWNSCALE = 2
 TOP, BOTTOM = "top", "bottom"
+OUTLINE: RGBA = (0, 0, 0, 150)
+OUTLINE_LARGE, OUTLINE_SMALL, OUTLINE_LARGE_FROM = 4, 2, 60
 
 
 
@@ -87,6 +90,20 @@ def draw_text(font: rl.Font, text: str, size: float, rect: tuple[float, float, f
   if shadow is not None:
     rl.draw_text_ex(font, text, rl.Vector2(tx, ty + shadow_dy), size, 0, color(shadow))
   rl.draw_text_ex(font, text, rl.Vector2(tx, ty), size, 0, color(rgba))
+
+
+def draw_outlined_text(font: rl.Font, text: str, size: float, rect: tuple[float, float, float, float], rgba: RGBA,
+                       h_align: str = CENTER) -> None:
+  """draw_text, vertically centred, with an even dark outline: large text stays readable on a bright sky. The outline's
+  eight copies are one native call."""
+  if not text:
+    return
+  x, y, w, h = rect
+  measured = measure_text_cached(font, text, int(size))
+  tx = x if h_align == LEFT else x + (w - measured.x) / 2
+  draw_text_ui_style(text, tx, y + (h - measured.y) / 2, size, color(rgba), font=font,
+                     border_width=OUTLINE_LARGE if size >= OUTLINE_LARGE_FROM else OUTLINE_SMALL, shadow_offset=0.0,
+                     border_color=color(OUTLINE), align="left_top", y_offset=0.0)
 
 
 def draw_vertical_gradient(x: float, y: float, w: float, h: float, stops: tuple[tuple[float, RGBA], ...]) -> None:
@@ -183,6 +200,11 @@ def draw_rounded_rect(x: float, y: float, w: float, h: float, radius: float, rgb
     return
   roundness = clamp(radius / (min(w, h) / 2), 0.0, 1.0) if radius > 0 else 0.0
   rl.draw_rectangle_rounded(rl.Rectangle(x, y, w, h), roundness, 12, color(rgba))
+
+
+def draw_rounded_frame(x: float, y: float, w: float, h: float, radius: float, px: float, rgba: RGBA) -> None:
+  """The outline of draw_rounded_rect, px wide."""
+  rl.draw_rectangle_rounded_lines_ex(rl.Rectangle(x, y, w, h), clamp(radius / (min(w, h) / 2), 0.0, 1.0), 12, px, color(rgba))
 
 
 def draw_polygon_outline(points: np.ndarray, rgba: RGBA, width: float) -> None:

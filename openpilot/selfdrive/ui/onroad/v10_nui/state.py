@@ -183,6 +183,40 @@ def set_speed_colors(cruise_set: bool, status: str) -> tuple[RGBA, RGBA]:
   return (0xF2, 0xF5, 0xF9, 0xF2), (0xD1, 0xD8, 0xDF, 0xD0)
 
 
+# Speed camera sign (not in v10-nui): carrotMan's display-only sdi* fields, with the kinds and ranges the external HUD's
+# camera sign uses (carrot/cluster/cluster_navi.py speed_camera_ahead).
+CAMERA_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 7, 8, 75, 76))
+SECTION_SDI_TYPES = frozenset((2, 3, 4))
+CAMERA_SHOW_M = 1000
+CAMERA_MAX_LIMIT_KPH = 200
+RING_RED: RGBA = (225, 30, 35, 255)
+RING_AMBER: RGBA = (255, 170, 0, 255)
+RING_OVER_ALPHAS = (255, 235, 205, 170, 140, 170, 205, 235)
+RING_OVER_STEP_MS = 62
+
+
+def speed_camera_ahead(kind: int, distance_m: int, limit_kph: int) -> tuple[int, int, bool] | None:
+  """(posted limit km/h, distance m, is a section) of the camera to show: a camera from 1 km out, a section while it runs."""
+  if kind not in CAMERA_SDI_TYPES or not 0 < limit_kph <= CAMERA_MAX_LIMIT_KPH or distance_m <= 0:
+    return None
+  section = kind in SECTION_SDI_TYPES
+  return (int(limit_kph), int(distance_m), section) if section or distance_m <= CAMERA_SHOW_M else None
+
+
+def camera_ring_color(speed: float, limit: float, now_ms: int) -> RGBA:
+  """Red; amber above 85 % of the limit; pulsing red above it."""
+  if speed > limit:
+    return 255, 40, 40, RING_OVER_ALPHAS[(now_ms // RING_OVER_STEP_MS) % len(RING_OVER_ALPHAS)]
+  return RING_AMBER if speed > limit * 0.85 else RING_RED
+
+
+def camera_distance_text(distance_m: float, is_metric: bool) -> str:
+  if not is_metric:
+    feet = distance_m * METER_TO_FOOT
+    return f"{feet / 5280:.1f}mi" if feet >= 1000 else f"{round(feet)}ft"
+  return f"{distance_m / 1000:.1f}km" if distance_m >= 1000 else f"{round(distance_m)}m"
+
+
 def current_speed_colors(status: str) -> tuple[RGBA, RGBA]:
   """hud.cc drawCurrentSpeed: (speed colour, unit colour)."""
   if status == STATUS_DISENGAGED:

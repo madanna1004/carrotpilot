@@ -187,7 +187,7 @@ def load_scene(path: Path, log):
   for name in ('modelV2', 'controlsState', 'onroadEvents', 'liveCalibration', 'radarState', 'liveTracks', 'deviceState',
                'pandaStates', 'carParams', 'driverMonitoringState', 'carState', 'driverStateV2', 'roadCameraState',
                'wideRoadCameraState', 'managerState', 'selfdriveState', 'longitudinalPlan', 'gpsLocationExternal',
-               'carOutput', 'carControl', 'liveParameters', 'rawAudioData', 'carrotMan', 'peripheralState',
+               'carOutput', 'carControl', 'liveParameters', 'rawAudioData', 'carrotMan', 'carrotNavi', 'peripheralState',
                'navInstruction', 'liveDelay', 'lateralPlan', 'liveTorqueParameters', 'uiDebug'):
     if name not in services:
       try:

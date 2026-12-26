@@ -67,3 +67,13 @@ class RelSpeedFilter:
       self.value += (1.0 - math.exp(-dt / SPEED_TAU)) * (v_rel - self.value)
     self._track, self._time = track_id, now
     return self.value
+
+
+class DistanceFilter(RelSpeedFilter):
+  """The shown distance, smoothed the same way: without a radar the camera's estimate jumps by a metre several times a
+  second. It moves with the relative speed between samples, so it does not lag behind a car that is closing in."""
+
+  def step(self, d_rel: float, v_rel: float, track_id: int, now: float) -> float | None:
+    if self.value is not None and self._time is not None and math.isfinite(v_rel) and 0 <= now - self._time <= self.GAP_S:
+      self.value += v_rel * (now - self._time)
+    return self.update(d_rel, track_id, now)
