@@ -44,7 +44,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.stopping_params import get_stopping_speed
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
-from openpilot.selfdrive.carrot.deceleration_source import speed_camera_kph
+from openpilot.selfdrive.carrot.deceleration_source import NO_SPEED_CAMERA_KPH, speed_camera_kph
 from openpilot.selfdrive.carrot.signal_stop_prepare import PrepareAccel
 from openpilot.selfdrive.controls.lib.cruise_coasting import CruiseCoastingPlan, coasting_percent, no_coasting_lead
 
@@ -63,6 +63,12 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # its own candidate with this ramp instead of an obstacle inside the MPC.
 A_CRUISE_MIN_E2E = -0.5
 A_FORCE_DECEL_MIN = -1.2
+# Experimental mode without it: how far below the car the blended plan looks for the set speed (the MPC's default, brakes
+# at about 0.9 m/s^2), how far it may look for a speed camera's cap (about 2 m/s^2, as A_CRUISE_MIN in normal cruise)
+# and how fast it gets there.
+BLENDED_CRUISE_DROP = 2.0  # m/s
+CAMERA_CRUISE_DROP = 4.5  # m/s
+CAMERA_CRUISE_DROP_RATE = 2.5  # m/s per s
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 ALLOW_THROTTLE_THRESHOLD = 0.5
@@ -115,6 +121,7 @@ class LongitudinalPlanner:
     self.e2e_1p0 = False
     self.e2e_handover_frames = 0
     self.a_cruise = 0.0
+    self.blended_cruise_drop = BLENDED_CRUISE_DROP
     self._signal_prepare_accel = PrepareAccel()
     self._signal_prepare_time = None
     self._signal_prepare_previous = None
@@ -360,6 +367,7 @@ class LongitudinalPlanner:
       ),
       lead_track_frames=lead_track_frames,
       measured_a_ego=sm['carState'].aEgo,
+      blended_cruise_drop=self.update_blended_cruise_drop(sm, v_cruise_kph, reset_state),
     )
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
@@ -528,6 +536,22 @@ class LongitudinalPlanner:
     if self.e2e_1p0:
       self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_target_prev) / 2.0
       self.a_desired = float(self.output_a_target)
+
+  def update_blended_cruise_drop(self, sm, v_cruise_kph, reset_state):
+    """Let the experimental plan brake for a speed camera or section about as hard as normal cruise. It looks 2 m/s below
+    the car at most, however fast the car comes: from 107 km/h, 297 m before a 60 camera, it passed at 73 (simulation,
+    2026-12-27). Down to the camera's cap, and no further, it may look CAMERA_CRUISE_DROP below. The driver's
+    experimental mode only: ExperimentalAutospeed has its own ramp, and curves, bumps and road limits stay as they were."""
+    drop = BLENDED_CRUISE_DROP
+    if (self.mpc.mode == 'blended' and sm['selfdriveState'].experimentalMode and not self.e2e_1p0 and not reset_state
+        and not sm['carState'].gasPressed):
+      camera_kph = speed_camera_kph(get_carrot_man(sm))
+      if camera_kph < min(v_cruise_kph, NO_SPEED_CAMERA_KPH):
+        over = self.v_desired_filter.x - camera_kph * CV.KPH_TO_MS * self.vCluRatio
+        if math.isfinite(over):
+          drop = float(np.clip(over, BLENDED_CRUISE_DROP, CAMERA_CRUISE_DROP))
+    self.blended_cruise_drop = min(drop, self.blended_cruise_drop + CAMERA_CRUISE_DROP_RATE * self.dt)
+    return self.blended_cruise_drop
 
   def apply_lead2_predecel(self, sm, carrot, reset_state, force_slow_decel, now=None):
     """Cap the final target when the car ahead of the lead brakes (lead2_predecel.py). After the plan, like the signal

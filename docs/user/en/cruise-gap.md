@@ -102,6 +102,8 @@ With the toggle off, and when the car briefly hands over to end-to-end without E
 
 On a Chevrolet with a comma pedal (such as a Bolt without stock ACC), Experimental mode stays on without the alpha longitudinal toggle (since 2026-12-27). Before, the screen program turned it off at every engagement.
 
+With the toggle off, Experimental mode also brakes for speed cameras and average-speed sections as normal cruise does, at up to about 2 m/s² (since 2026-12-27). Before, it braked at about 0.9 m/s² at most, so a car well above the limit was still too fast at the camera. The braking builds up over about a second. Slowing for curves, bumps, road limits and the car ahead is unchanged.
+
 <a id="acceleration-table"></a>
 ## 2. Speed-based acceleration table
 
