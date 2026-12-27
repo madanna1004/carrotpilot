@@ -4,6 +4,7 @@ import time
 import threading
 from collections.abc import Callable
 from enum import Enum
+from opendbc.car.gm.values import GMFlags
 from openpilot.cereal import messaging, car, log
 from openpilot.common import comma_screen
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -36,6 +37,15 @@ def new_ui_mode(value) -> int:
   if isinstance(value, int) and NEW_UI_CARROT <= value <= NEW_UI_ROBOT:
     return value
   return NEW_UI_CARROT
+
+
+def longitudinal_control(CP, alpha_enabled: bool) -> bool:
+  """Whether openpilot drives the gas and brake. A comma pedal GM car (PEDAL_LONG) has it without the alpha toggle, which
+  it offers all the same: read from the toggle alone, the settings page removed ExperimentalMode on every engagement
+  (Bolt No-ACC, 2026-12-27)."""
+  if CP.brand == "gm" and CP.flags & GMFlags.PEDAL_LONG and CP.openpilotLongitudinalControl:
+    return True
+  return bool(alpha_enabled if CP.alphaLongitudinalAvailable else CP.openpilotLongitudinalControl)
 
 
 class UIStatus(Enum):
@@ -298,10 +308,7 @@ class UIState:
     CP_bytes = self.params.get("CarParamsPersistent")
     if CP_bytes is not None:
       self.CP = messaging.log_from_bytes(CP_bytes, car.CarParams)
-      if self.CP.alphaLongitudinalAvailable:
-        self.has_longitudinal_control = self.params.get_bool("AlphaLongitudinalEnabled")
-      else:
-        self.has_longitudinal_control = self.CP.openpilotLongitudinalControl
+      self.has_longitudinal_control = longitudinal_control(self.CP, self.params.get_bool("AlphaLongitudinalEnabled"))
 
     self.show_debug_ui = self.params.get_int("ShowDebugUI")
     self.show_date_time = self.params.get_int("ShowDateTime")

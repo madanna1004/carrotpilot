@@ -195,3 +195,22 @@ def test_ascm_longitudinal_does_not_depend_on_alpha_opt_in(gm_params, alpha):
   assert not cp.alphaLongitudinalAvailable
   assert not cp.pcmCruise
   assert not cp.safetyConfigs[0].safetyParam & GMSafetyFlags.HW_CAM_LONG
+
+
+@pytest.mark.parametrize('brand,flags,available,op_long,alpha,expected', [
+  ('gm', 1, True, True, False, True),       # comma pedal (Bolt No-ACC): the alpha toggle is offered but not needed
+  ('gm', 1, True, True, True, True),
+  ('gm', 1, True, False, False, False),
+  ('gm', 2, True, True, False, False),      # not a pedal car: the toggle decides, also right after switching it off
+  ('gm', 2, True, False, True, True),
+  ('hyundai', 1, True, True, False, False),  # the same bit means something else on another brand
+  ('gm', 0, False, True, False, True),
+  ('toyota', 0, False, False, True, False),
+])
+def test_settings_know_who_drives_the_gas_and_brake(brand, flags, available, op_long, alpha, expected):
+  """ExperimentalMode is removed by the settings page when this says False."""
+  tree = ast.parse((ROOT / 'selfdrive/ui/ui_state.py').read_text())
+  function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'longitudinal_control')
+  execute([function], scope := {'GMFlags': NS(PEDAL_LONG=1)})
+  cp = NS(brand=brand, flags=flags, alphaLongitudinalAvailable=available, openpilotLongitudinalControl=op_long)
+  assert scope['longitudinal_control'](cp, alpha) is expected

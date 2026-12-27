@@ -100,6 +100,8 @@ While Experimental mode drives, normal cruise's traffic light logic still watche
 
 With the toggle off, and when the car briefly hands over to end-to-end without Experimental mode (e2ePrepare), it works as before. Nothing changes in normal cruise, while cruise is off, or while the pedals set the speed.
 
+On a Chevrolet with a comma pedal (such as a Bolt without stock ACC), Experimental mode stays on without the alpha longitudinal toggle (since 2026-12-27). Before, the screen program turned it off at every engagement.
+
 <a id="acceleration-table"></a>
 ## 2. Speed-based acceleration table
 
