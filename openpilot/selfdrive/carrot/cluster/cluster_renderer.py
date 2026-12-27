@@ -126,7 +126,7 @@ from cluster_scene import (
 )
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_utils import blink_visible, clamp
-from cluster_navi import camera_ring_level, speed_camera_ahead
+from cluster_navi import camera_ring_level, camera_sign
 import filament_view
 
 
@@ -4933,7 +4933,7 @@ class ClusterUiRenderer(ScreensDrawMixin, ReverseDrawMixin, SportDrawMixin, Layo
         navi = getattr(state, "navi_live", None)
         if navi is None or dashboard is None or not dashboard.connected:
             return
-        camera = speed_camera_ahead(navi.speed)
+        camera = camera_sign(state)
         if camera is None:
             return
         limit, distance, section = camera

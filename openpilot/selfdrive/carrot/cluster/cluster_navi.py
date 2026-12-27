@@ -97,6 +97,18 @@ def speed_camera_ahead(speed: NaviSpeedInfo | None) -> tuple[int, int, bool] | N
     return None
 
 
+def camera_sign(state: Any) -> tuple[int, int, bool] | None:
+    """speed_camera_ahead for the drawn state. A section carrot holds after the phone stopped reporting it (a tunnel)
+    is carrotMan's sign only (type 4), and goes before the plain camera the phone reports at its end."""
+    camera = speed_camera_ahead(state.navi_live.speed)
+    if camera is not None and camera[2]:
+        return camera
+    distance, limit = getattr(state, "safety_sign_distance_m", None), getattr(state, "safety_sign_limit_kph", None)
+    if getattr(state, "safety_sign_type", None) == 4 and (distance or 0) > 0 and 0 < (limit or 0) <= MAX_ROAD_LIMIT_KPH:
+        return int(limit), int(distance), True
+    return camera
+
+
 def camera_ring_level(speed_kph: float, limit_kph: float) -> str:
     """The sign's ring as StarPilot's: "over" above the limit (pulsing red), "warn" above 85 % (orange), else "normal"."""
     if speed_kph > limit_kph:

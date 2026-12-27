@@ -50,7 +50,7 @@ def test_the_ring_warns_from_85_percent():
   assert [camera_ring_level(v, 50) for v in (40, 43, 51)] == ["normal", "warn", "over"]
 
 
-def drawn_sign(monkeypatch, speed_text, connected=True, **camera):
+def drawn_sign(monkeypatch, speed_text, connected=True, held=None, **camera):
   renderer = object.__new__(Renderer)
   texts, squares = [], []
   renderer._measure_text = lambda text, size, *a: (len(text) * size * 0.5, size)
@@ -60,6 +60,8 @@ def drawn_sign(monkeypatch, speed_text, connected=True, **camera):
   monkeypatch.setattr(renderer_mod.rl, "draw_rectangle_rounded", lambda rect, *a: squares.append(rect))
   monkeypatch.setattr(renderer_mod.rl, "draw_rectangle_rec", lambda *a: None)
   state = NS(speed_kph=float(speed_text), navi_dashboard=NS(connected=connected), navi_live=NS(speed=speed(**camera)))
+  if held is not None:   # carrotMan's sign: type, distance, limit
+    state.safety_sign_type, state.safety_sign_distance_m, state.safety_sign_limit_kph = held
   renderer._draw_yeppeuni_camera_sign(state, speed_text, 100.0, 136.0, 118.0)
   return texts, squares
 
@@ -75,6 +77,17 @@ def test_the_sign_stands_one_centimetre_right_of_the_speed(monkeypatch):
   assert lefts["48"] - two_digits == pytest.approx(renderer_mod.YEPPEUNI_CAMERA_GAP_PX)
   assert lefts["7"] == lefts["48"]  # it does not jump while the car slows down
   assert lefts["104"] - lefts["48"] == pytest.approx(118.0 * 0.5)
+
+
+def test_a_section_held_in_a_tunnel_keeps_its_sign(monkeypatch):
+  end_camera = {"sdi_type": 1, "sdi_distance_m": 640, "sdi_speed_limit_kph": 60}
+  for camera in ({}, end_camera):   # the phone reports nothing, or the end as a plain camera
+    texts, _ = drawn_sign(monkeypatch, "48", held=(4, 650, 70), **camera)
+    assert [t[0] for t in texts] == ["70", "650m"]
+  running = {"sdi_type": 4, "sdi_distance_m": 0, "sdi_speed_limit_kph": 60, "sdi_block_distance_m": 640}
+  assert [t[0] for t in drawn_sign(monkeypatch, "48", held=(4, 650, 70), **running)[0]] == ["60", "640m"], "the phone's own first"
+  assert [t[0] for t in drawn_sign(monkeypatch, "48", held=(9, 650, None), **end_camera)[0]] == ["60", "640m"]
+  assert drawn_sign(monkeypatch, "48", held=(9, 650, None)) == drawn_sign(monkeypatch, "48", held=(4, 0, 70)) == ([], [])
 
 
 def test_no_sign_without_the_phone_or_a_camera(monkeypatch):
