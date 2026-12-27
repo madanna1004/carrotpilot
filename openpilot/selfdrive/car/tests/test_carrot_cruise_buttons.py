@@ -684,8 +684,8 @@ def test_engaged_gas_tap_changes_speed_without_automatic_activation(auto_cruise,
     assert helper._activate_cruise == 0
 
 
-@pytest.mark.parametrize('pressed_frames', [0, 1, 20, 39, 40, 41, 100])
-def test_engaged_gas_tap_keeps_existing_duration_boundary(pressed_frames):
+@pytest.mark.parametrize('pressed_frames', [0, 1, 9, 10, 20, 39, 40, 41, 100])
+def test_engaged_gas_tap_duration_boundaries(pressed_frames):
   helper, CS, CC = make_pedal_speed_helper(0, 50, True)
   CS.gasPressed, CS.gas = True, 0.1
   for _ in range(pressed_frames):
@@ -693,10 +693,35 @@ def test_engaged_gas_tap_keeps_existing_duration_boundary(pressed_frames):
     assert helper._update_cruise_state(CS, CC, 80) == 80
   CS.gasPressed, CS.gas = False, 0
   helper._prepare_brake_gas(CS, CC)
-  is_tap = 0 < pressed_frames < helper._gas_tok_timer
+  is_tap = 10 <= pressed_frames < helper._gas_tok_timer   # shorter: the pedal's threshold flickering
   assert helper._gas_tok == is_tap
   assert helper._update_cruise_state(CS, CC, 80) == (90 if is_tap else 80)
   assert helper._activate_cruise == 0
+
+
+def gas_runs(helper, CS, CC, runs, speed=70):
+  """The set speed after (pressed, frames) runs at 100 Hz."""
+  for pressed, frames in runs:
+    CS.gasPressed, CS.gas = pressed, 0.1 if pressed else 0
+    for _ in range(frames):
+      helper._prepare_brake_gas(CS, CC)
+      speed = helper._update_cruise_state(CS, CC, speed)
+  return speed
+
+
+def test_a_pedal_flickering_at_its_threshold_is_no_gas_tap():
+  # carState.gasPressed of the 2019 Bolt No-ACC on 2026-12-27: 70 became 150 km/h within 0.6 s
+  pressed = [120, 6, 3, 11, 4, 4, 4, 4, 2]
+  released = [10, 8, 1, 2, 2, 4, 2, 2, 94]
+  helper, CS, CC = make_pedal_speed_helper(0, 8, True)
+  assert gas_runs(helper, CS, CC, [run for p, r in zip(pressed, released, strict=True) for run in ((True, p), (False, r))]) == 70
+  assert gas_runs(helper, CS, CC, [(True, 20), (False, 30)]) == 80, 'a tap after it counts'
+
+
+def test_quick_gas_taps_in_a_row_all_count():
+  helper, CS, CC = make_pedal_speed_helper(0, 50, True)
+  assert gas_runs(helper, CS, CC, [(True, 15), (False, 12)] * 3) == 100
+  assert gas_runs(helper, CS, CC, [(False, 50), (True, 15), (False, 9), (True, 15), (False, 50)], 100) == 110, 'too close to be two'
 
 
 @pytest.mark.parametrize('auto_cruise', [0, 1, 2, 3])

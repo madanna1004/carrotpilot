@@ -61,6 +61,10 @@ ALWAYS_LATERAL_PARAM = "AlwaysLateral"
 # fault avoidance begins at 85 degrees, so leave margin below that boundary.
 AUTO_CRUISE_MAX_STEERING_ANGLE = 70.0
 WEB_SPEED_STEP = 5  # km/h, the Carrot web remote's set-speed buttons (VCruiseCarrot._web_speed_step)
+# A gas tap is a press and a release before it of at least 0.1 s each. A foot resting at the pedal's threshold flickers
+# in 0.02-0.11 s bursts at most 0.1 s apart: counted as taps they took the set speed from 70 to 150 km/h within 0.6 s
+# (Bolt No-ACC, 2026-12-27). The driver's own short presses that day were 0.15 s and longer.
+GAS_TOK_MIN_FRAMES = 10
 CRUISE_NEAREST_FUNC = {
   ButtonType.accelCruise: math.ceil,
   ButtonType.decelCruise: math.floor,
@@ -199,6 +203,8 @@ def has_gm_gap_menu(CP) -> bool:
 
 
 class VCruiseCarrot:
+  _gas_released_count = GAS_TOK_MIN_FRAMES  # frames released before the current gas press
+
   button_frame_ts: int | None = None  # newest wheel-button frame time, set by card each frame (GM)
   # this drive's Always Lateral from a long cancel press (CancelButtonMode 2), None until one: card's own value, sent
   # to controlsd in carState.alwaysLateral and never stored, so the next drive starts from the saved setting
@@ -1301,6 +1307,8 @@ class VCruiseCarrot:
   def _prepare_brake_gas(self, CS, CC):
     if CS.gasPressed:
       gas_pressed_start = self._gas_pressed_count <= 0
+      if self._gas_pressed_count < 0:
+        self._gas_released_count = -self._gas_pressed_count
       cancel_soft_hold = gas_pressed_start and self._soft_hold_active > 0 and self._cruise_cancel_state
       self._paddle_decel_active = False
       self._gas_pressed_count = max(1, self._gas_pressed_count + 1)
@@ -1317,7 +1325,8 @@ class VCruiseCarrot:
         self.carrot_cruise_active = False
         self._cruise_control(-1, 0, "Cruise off (gas pressed)")
     else:
-      self._gas_tok = True if 0 < self._gas_pressed_count < self._gas_tok_timer and not self.speedcam_gas_tok_consumed else False
+      self._gas_tok = (GAS_TOK_MIN_FRAMES <= self._gas_pressed_count < self._gas_tok_timer and
+                       self._gas_released_count >= GAS_TOK_MIN_FRAMES and not self.speedcam_gas_tok_consumed)
       self._gas_pressed_count = min(-1, self._gas_pressed_count - 1)
       if self._gas_pressed_count < -1:
         self._gas_pressed_count_last = 0
