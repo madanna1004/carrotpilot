@@ -125,6 +125,15 @@ def test_display_sign_priority(services):
   assert sign(s) == (-1, 0, 0)
   s.nSdiType, s.nSdiDist, s.nSdiSpeedLimit = 1, 10**9, 999
   assert sign(s) == (1, 10**6, 300), "bounded"
+  # a running section: TMAP sends 0 m to it and the distance to its end in the block (Bolt, 2026-12-27)
+  s.nSdiType, s.nSdiDist, s.nSdiSpeedLimit, s.nSdiBlockType, s.nSdiBlockDist = 4, 0, 60, 2, 3119
+  assert sign(s) == (4, 3119, 60)
+  s.nSdiPlusType = 22
+  assert sign(s) == (4, 3119, 60), "before the bump behind"
+  s.nSdiType, s.nSdiDist, s.nSdiBlockType, s.nSdiBlockDist = 87, 289, 3, 289
+  assert sign(s) == (87, 289, 60), "its end"
+  s.nSdiDist, s.nSdiBlockType, s.nSdiBlockDist, s.nSdiPlusType = 0, -1, 0, -1
+  assert sign(s) == (-1, 0, 0), "passed"
 
 
 def test_hud_sign_schema_defaults_to_none():

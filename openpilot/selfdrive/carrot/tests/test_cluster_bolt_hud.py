@@ -34,6 +34,11 @@ def speed(**kw):
          secondary_sdi_speed_limit_kph=60), (60, 400, False)),
   (speed(sdi_type=17, sdi_distance_m=123), None),
   (speed(sdi_type=2, sdi_distance_m=3000, sdi_speed_limit_kph=100), (100, 3000, True)),
+  # TMAP's section codes 86/87; inside a section the distance to its end is the block's (2026-12-27)
+  (speed(sdi_type=86, sdi_distance_m=297, sdi_speed_limit_kph=60, sdi_block_distance_m=3226), (60, 297, True)),
+  (speed(sdi_type=4, sdi_distance_m=0, sdi_speed_limit_kph=60, sdi_block_distance_m=3119), (60, 3119, True)),
+  (speed(sdi_type=87, sdi_distance_m=289, sdi_speed_limit_kph=60, sdi_block_distance_m=289), (60, 289, True)),
+  (speed(sdi_type=1, sdi_distance_m=0, sdi_speed_limit_kph=60, sdi_block_distance_m=300), None),
   (speed(sdi_type=1, sdi_distance_m=200, sdi_speed_limit_kph=50, section_active=True, section_speed_limit_kph=80,
          section_remaining_distance_m=4200.0), (80, 4200, True)),
 ])

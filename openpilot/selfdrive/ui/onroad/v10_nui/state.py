@@ -185,8 +185,8 @@ def set_speed_colors(cruise_set: bool, status: str) -> tuple[RGBA, RGBA]:
 
 # Speed camera sign (not in v10-nui): carrotMan's display-only sdi* fields, with the kinds and ranges the external HUD's
 # camera sign uses (carrot/cluster/cluster_navi.py speed_camera_ahead).
-CAMERA_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 7, 8, 75, 76))
-SECTION_SDI_TYPES = frozenset((2, 3, 4))
+CAMERA_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 7, 8, 75, 76, 86, 87))
+SECTION_SDI_TYPES = frozenset((2, 3, 4, 86, 87))
 CAMERA_SHOW_M = 1000
 CAMERA_MAX_LIMIT_KPH = 200
 RING_RED: RGBA = (225, 30, 35, 255)

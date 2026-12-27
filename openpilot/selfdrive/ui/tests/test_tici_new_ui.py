@@ -673,6 +673,7 @@ def test_lead_distance_is_smooth_and_follows_a_new_lead():
 @pytest.mark.parametrize(("kind", "distance", "limit", "expected"), [
   (1, 320, 50, (50, 320, False)), (1, 1000, 80, (80, 1000, False)), (1, 1001, 80, None),   # a camera: from 1 km
   (4, 5400, 100, (100, 5400, True)),                                                       # a section: while it runs
+  (86, 297, 60, (60, 297, True)), (87, 289, 60, (60, 289, True)),                          # its start and end as TMAP sends them
   (-1, 0, 0, None), (1, 0, 50, None), (1, 300, 0, None), (1, 300, 250, None), (22, 100, 30, None)])   # 22: a speed bump
 def test_speed_camera_ahead(kind, distance, limit, expected):
   assert s.speed_camera_ahead(kind, distance, limit) == expected

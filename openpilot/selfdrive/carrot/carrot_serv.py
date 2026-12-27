@@ -115,10 +115,12 @@ SECTION_HOLD_MIN_SPEED_KPH = 30.0
 # by dead reckoning inside a tunnel, so they cannot release a network section hold.
 SECTION_HOLD_GNSS_SOURCES = ('phone', 'device')
 SECTION_HOLD_GNSS_FRESH_S = 3.0
-SDI_SPEED_TYPES = (0, 1, 2, 3, 4, 7, 8, 75, 76)  # SDI types whose speed limit _update_sdi uses
-# Point cameras held after the pass (AutoNaviCameraPassHoldTime), section start/end (2/3) included; not inside a
-# section (4, its own hold), bumps (22) or police/Waze reports (100/101).
-CAMERA_PASS_HOLD_TYPES = (0, 1, 2, 3, 7, 8, 75, 76)
+# SDI types whose speed limit _update_sdi uses. 86/87: the start and end of a section as TMAP also sends them (2026-12-27,
+# 60 km/h: 86 with block type 1 then 2, 4 inside, 87 with block type 3 for the last 289 m); TMAP gives them no name.
+SDI_SPEED_TYPES = (0, 1, 2, 3, 4, 7, 8, 75, 76, 86, 87)
+# Point cameras held after the pass (AutoNaviCameraPassHoldTime), section start/end (2/3, 86/87) included; not
+# inside a section (4, its own hold), bumps (22) or police/Waze reports (100/101).
+CAMERA_PASS_HOLD_TYPES = (0, 1, 2, 3, 7, 8, 75, 76, 86, 87)
 CAMERA_PASS_ARM_M = 50.0  # the final approach, as for the rear-camera hold
 CAMERA_PASS_MAX_S = 10
 
@@ -933,7 +935,9 @@ class CarrotServ:
         0: "신호과속",
         1: "과속 (고정식)",
         2: "구간단속 시작",
+        86: "구간단속 시작",
         3: "구간단속 끝",
+        87: "구간단속 끝",
         4: "구간단속중",
         5: "꼬리물기단속카메라",
         6: "신호 단속",
@@ -1005,7 +1009,9 @@ class CarrotServ:
         0: "Signal speed enforcement",
         1: "Speed camera (fixed)",
         2: "Section control start",
+        86: "Section control start",
         3: "Section control end",
+        87: "Section control end",
         4: "Under section control",
         5: "Block-the-box camera",
         6: "Signal violation enforcement",
@@ -1077,7 +1083,9 @@ class CarrotServ:
         0: "信号测速/闯灯拍照",
         1: "固定测速摄像头",
         2: "区间测速开始",
+        86: "区间测速开始",
         3: "区间测速结束",
+        87: "区间测速结束",
         4: "区间测速中",
         5: "路口压线摄像头",
         6: "闯红灯拍照",
@@ -1155,7 +1163,8 @@ class CarrotServ:
     """The external HUD's sign, display only: the enforcement section Carrot holds when it is the cap or nothing else is
     ahead, else Carrot's own SDI (the cameras it slows for, and every kind from its own navigation), else the
     Navdy/phone navigation's SDI slot (bus lane, signal camera, school zone, ...), else the secondary SDI (a bump
-    behind a camera). section: (posted limit km/h, remaining m) or None.
+    behind a camera). A running section is sent at 0 m with the distance to its end in the block: that is its sign.
+    section: (posted limit km/h, remaining m) or None.
     (type, distance m, posted limit km/h); (-1, 0, 0) for none."""
     def bounded(value, high):
       try:
@@ -1167,6 +1176,9 @@ class CarrotServ:
       return 4, bounded(section[1], 10**6), bounded(section[0], 300)
     if own:
       return int(self.nSdiType), bounded(self.nSdiDist, 10**6), bounded(self.nSdiSpeedLimit, 300)
+    if (self.nSdiType in SDI_SPEED_TYPES and self.nSdiSpeedLimit > 0 and getattr(self, 'nSdiBlockType', -1) in (2, 3)
+        and getattr(self, 'nSdiBlockDist', 0) > 0):  # as _update_sdi takes a section
+      return 4, bounded(self.nSdiBlockDist, 10**6), bounded(self.nSdiSpeedLimit, 300)
     speed = getattr(getattr(self, 'carrot_navi_control', None), 'speed', None) if self.carrot_navi_active else None
     if speed is not None and getattr(speed, 'sign_type', -1) >= 0 and getattr(speed, 'sign_distance_m', 0) > 0:
       return int(speed.sign_type), bounded(speed.sign_distance_m, 10**6), 0

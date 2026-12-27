@@ -189,6 +189,7 @@ class NaviSpeedInfo:
     section_remaining_distance_m: float | None = None
     section_remaining_time_s: int | None = None
     section_progress: float | None = None
+    sdi_block_distance_m: int | None = None  # to the end of the section the sdi item belongs to
 
 
 @dataclass(frozen=True, slots=True)

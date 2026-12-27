@@ -31,8 +31,8 @@ ROAD_LIMIT_STEP_KPH = 10
 SPEED_BUMP_SDI_TYPE = 22
 # Speed enforcement the HUD's camera sign shows: the same rule as StarPilot's own phone camera sign
 # (starpilot/navigation/carrot_navi_ws.speed_info, starpilot/ui/onroad_carrot_hud._carrot_camera). Display only.
-CAMERA_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 7, 8, 75, 76))
-SECTION_SDI_TYPES = frozenset((2, 3, 4))
+CAMERA_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 7, 8, 75, 76, 86, 87))
+SECTION_SDI_TYPES = frozenset((2, 3, 4, 86, 87))
 CAMERA_SHOW_M = 1000
 
 
@@ -78,18 +78,19 @@ def speed_camera_ahead(speed: NaviSpeedInfo | None) -> tuple[int, int, bool] | N
     """(limit kph, distance m, is_section) for the camera sign, or None.
 
     A running section wins with its limit and remaining distance; then sdi, then sdi_secondary, the first speed camera
-    with a limit deciding. A point camera shows from 1 km out, a section while it runs, as StarPilot's own sign."""
+    with a limit deciding. A point camera shows from 1 km out, a section while it runs, as StarPilot's own sign. A
+    running section is sent at 0 m with the distance to its end in the block."""
     if speed is None:
         return None
     if speed.section_active and 0 < (speed.section_speed_limit_kph or 0) <= MAX_ROAD_LIMIT_KPH:
         return int(speed.section_speed_limit_kph), max(0, int(speed.section_remaining_distance_m or 0)), True
-    for kind, distance, limit in ((speed.sdi_type, speed.sdi_distance_m, speed.sdi_speed_limit_kph),
-                                  (speed.secondary_sdi_type, speed.secondary_sdi_distance_m,
-                                   speed.secondary_sdi_speed_limit_kph)):
+    for kind, distance, limit, block in (
+            (speed.sdi_type, speed.sdi_distance_m, speed.sdi_speed_limit_kph, speed.sdi_block_distance_m),
+            (speed.secondary_sdi_type, speed.secondary_sdi_distance_m, speed.secondary_sdi_speed_limit_kph, None)):
         if kind not in CAMERA_SDI_TYPES or not 0 < (limit or 0) <= MAX_ROAD_LIMIT_KPH:
             continue
         section = kind in SECTION_SDI_TYPES
-        distance = max(0, int(distance or 0))
+        distance = max(0, int(distance or (block if section else 0) or 0))
         if not section and not 0 < distance <= CAMERA_SHOW_M:
             return None
         return int(limit), distance, section
@@ -268,6 +269,7 @@ def parse_carrot_navi(
                 sdi_type=_int(speed_item, "sdiType", -1) if bool(_get(speed_item, "sdiPresent")) else None,
                 sdi_distance_m=max(0, _int(speed_item, "sdiDistanceM")) if bool(_get(speed_item, "sdiPresent")) else None,
                 sdi_speed_limit_kph=max(0, _int(speed_item, "sdiSpeedLimitKph")) if bool(_get(speed_item, "sdiPresent")) else None,
+                sdi_block_distance_m=max(0, _int(speed_item, "sdiBlockDistanceM")) if bool(_get(speed_item, "sdiPresent")) else None,
                 secondary_sdi_type=(
                     _int(speed_item, "secondarySdiType", -1) if bool(_get(speed_item, "secondarySdiPresent")) else None
                 ),
